@@ -45,13 +45,13 @@
     <arg name="controller_params_file" default="/tmp/wolf_controller_params/$(var robot_model)_params_$(var robot_name).ros2.yaml" description="shared resolved ROS2 controller params file"/>
 
     <!-- Planner arguments -->
-    <arg name="launch_planner"  default="false" description="launch the MPC planner"/>
+    <arg name="launch_planner"  default="true" description="start the paired MPC planner; false keeps controller-only bringup"/>
     <arg name="planner_config_package" default="wolf_planner" description="package owning the selected planner model/configuration"/>
     <arg name="planner_config_directory" default="" description="configuration directory relative to its package share"/>
     <arg name="planner_type" default="default" description="MPC planner plugin: default or adaptive"/>
-    <arg name="planner_autostart" default="false" description="request guarded MPC entry after a valid policy and reference stream exist"/>
+    <arg name="planner_autostart" default="true" description="request guarded MPC entry after operator stand-up and a valid reference stream; never performs stand-up"/>
     <arg name="planner_params_file" default="" description="additional planner ROS2 parameter YAML, applied last"/>
-    <arg name="planner_urdf_file" default="" description="override the planner robot URDF; empty uses the bundled robot model"/>
+    <arg name="planner_urdf_file" default="" description="explicit planner URDF override; empty exports the same robot and sensor payload used by the controller"/>
     <arg name="planner_task_file" default="" description="override the planner task.info"/>
     <arg name="planner_reference_file" default="" description="override the planner reference.info"/>
     <arg name="planner_gait_file" default="" description="override the planner gait.info"/>
@@ -74,9 +74,12 @@
     <!-- The planner launch owns its namespace. Keep it outside the controller's
          pushed namespace so robot_name is applied exactly once. -->
     <group if="$(var launch_planner)">
-        <include file="$(find-pkg-share wolf_planner)/launch/launch_planner.launch.py">
+        <include file="$(find-pkg-share wolf_description_utils)/launch/planner.launch.py">
             <arg name="robot_model" value="$(var robot_model)"/>
             <arg name="robot_name" value="$(var robot_name)"/>
+            <arg name="sensors" value="$(var sensors)"/>
+            <arg name="period" value="$(var period)"/>
+            <arg name="arm_name" value="$(var arm_name)"/>
             <arg name="config_package" value="$(var planner_config_package)"/>
             <arg name="config_directory" value="$(var planner_config_directory)"/>
             <arg name="planner_type" value="$(var planner_type)"/>
@@ -87,7 +90,6 @@
             <arg name="reference_file" value="$(var planner_reference_file)"/>
             <arg name="gait_file" value="$(var planner_gait_file)"/>
             <arg name="use_sim_time" value="$(var use_sim_time)"/>
-            <arg name="rviz" value="false"/>
         </include>
     </group>
 

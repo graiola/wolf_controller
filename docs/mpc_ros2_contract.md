@@ -7,16 +7,18 @@ changes. Starting the controller alone keeps the WPG workflow.
 
 ## Combined ROS 2 bringup
 
-The ROS 2 entry point can include the planner next to the controller:
+The robot entrypoint starts the controller and planner together by default:
 
 ```bash
-ros2 launch wolf_controller wolf_controller_bringup.launch.xml \
-  robot_model:=spot robot_name:=spot1 launch_planner:=true \
-  planner_type:=default planner_autostart:=false use_sim_time:=true
+source install/setup.bash
+ros2 launch spot_description controller.launch.xml robot_name:=spot1
 ```
 
-`launch_planner` defaults to `false`; controller-only bringup does not resolve or
-load the planner package. With it enabled, the include uses the planner's ROS 2
+`launch_planner` and `planner_autostart` default to `true`. Passing
+`launch_planner:=false` selects controller-only bringup without resolving or
+loading the planner package. The generic controller launch includes the shared
+`wolf_description_utils/launch/planner.launch.py` adapter, which exports the
+selected robot's physical model and includes the planner's ROS 2
 `launch_planner.launch.py`. Both launches apply `robot_name` once, so the example
 places the controller and planner in `/spot1`. An empty `robot_name` uses `/`.
 `use_sim_time` reaches the planner and the controller bringup nodes. The robot
@@ -28,7 +30,7 @@ launch group has exited.
 | Bringup argument | Planner setting |
 | --- | --- |
 | `planner_type` | `default` or `adaptive`; default is `default` |
-| `planner_autostart` | `autostart`; default is `false` |
+| `planner_autostart` | `autostart`; paired bringup defaults to `true` |
 | `planner_config_package` | Package owning the planner model/configuration |
 | `planner_config_directory` | Configuration directory relative to that package |
 | `planner_params_file` | Additional ROS 2 parameter YAML, applied last |
@@ -37,16 +39,25 @@ launch group has exited.
 | `planner_reference_file` | Override `reference.info` |
 | `planner_gait_file` | Override `gait.info` |
 
-Empty file overrides use the bundled configuration for `robot_model`. The
-additional parameter YAML has the same precedence as the standalone planner
+An empty `planner_urdf_file` exports the robot-owned xacro with the controller's
+selected sensor payload. Physical links, inertias and joint limits are retained;
+simulation/control extensions and the controller's floating root are excluded.
+The launch removes its temporary export at shutdown. Nonempty `arm_name` is
+rejected because the current twelve-joint MPC contract does not control an arm.
+Other empty file overrides use the selected configuration for `robot_model`.
+The additional parameter YAML has the same precedence as the standalone planner
 launch: values in that file override launch-provided parameters, including
 `autostart` and `use_sim_time` if present. Controller parameters continue to use
 the separate `controller_params` and `controller_params_file` arguments.
 
-Starting the planner leaves MPC entry manual by default. Setting
-`planner_autostart:=true` enables the planner's existing guarded start sequence;
-it still waits for ACTIVE controller state, compatible observations and a valid
-reference stream. The controller's existing startup timers remain unchanged.
+Paired startup enables the planner's guarded start sequence. It waits for
+operator-driven ACTIVE controller state, compatible observations and a valid
+reference stream; it never issues stand-up or motion commands. Set
+`planner_autostart:=false` to retain manual mode entry. The managed planner
+consumes only the controller-selected velocity with automatic trot/stance
+selection and standalone pose goals disabled. The controller's existing startup
+timers remain unchanged. The standalone planner launch keeps conservative
+manual-admission defaults for independent inspection.
 
 The keyboard executable is the installed `scripts/ros2/keyboard_node` Python
 program using `rclpy`; `plot_node` is built from `src/ros2/plot_node.cpp` in an

@@ -1,21 +1,52 @@
 # wolf_controller
 
 ROS 2 `ros2_control` plugin for WoLF quadrupeds. The supported workspace targets
-ROS 2 Jazzy. WPG locomotion remains available without the optional
-`wolf_planner`; MPC uses the same joint/IMU interfaces, whole-body solver and
-robot command authority.
+ROS 2 Jazzy. Normal robot bringup pairs the controller with `wolf_planner`;
+MPC uses the same joint/IMU interfaces, whole-body solver and robot command
+authority. An explicit controller-only installation keeps WPG available.
 
 ## Build and launch
 
-Use [wolf-setup](https://github.com/graiola/wolf-setup) to install the coordinated
-workspace, then build with ament/colcon:
+Use the default [wolf-setup](https://github.com/graiola/wolf-setup) installation
+to build the coordinated controller, planner and descriptions. Source its one
+workspace environment, then launch the robot:
 
 ```bash
-colcon build --packages-up-to wolf_controller
 source install/setup.bash
-ros2 launch wolf_controller wolf_controller_bringup.launch.xml \
-  robot_model:=spot robot_name:=spot1
+ros2 launch spot_description controller.launch.xml robot_name:=spot1
+# Go1 uses the same interface:
+ros2 launch go1_description controller.launch.xml robot_name:=go1
 ```
+
+The robot launch starts both processes in the same namespace and clock. The
+planner model is exported from the selected robot description, including its
+sensor payload. The controller still owns Nav2/manual command arbitration and
+stop handling; the planner consumes the selected velocity and chooses trot or
+stance. Launching does not issue a stand-up or motion command. After an operator
+stands the robot up, guarded MPC admission waits for a valid policy and all
+required reference streams.
+
+| Launch option | Default | Purpose |
+| --- | --- | --- |
+| `launch_planner` | `true` | Start the paired planner; `false` selects controller-only bringup |
+| `planner_autostart` | `true` | Request guarded MPC after operator stand-up; `false` leaves mode selection to the operator |
+| `planner_type` | `default` | Select `default` or `adaptive` MPC |
+| `use_sim_time` | `true` | Share simulation time across the controller and planner |
+| `sensors` | Robot-specific | Use the same physical sensor payload in both models |
+
+With a `wolf-setup --controller-only` installation, pass
+`launch_planner:=false`; the launch then does not resolve or import the planner.
+The controller and planner packages retain independent dependency graphs, and
+the default setup supplies their combined runtime closure. The generic
+`wolf_controller_bringup.launch.xml` remains available for robot adapters with
+the same paired defaults. An explicit `planner_urdf_file` override is an
+advanced option: its physical model must match the controller's payload and
+joint contract. Arms remain outside the locomotion integration and fail visibly
+when selected for paired MPC.
+
+Only one WoLF core may be configured in a process. Multiple namespaces or
+controller managers inside the same Gazebo process do not isolate core state;
+use separate simulator/controller processes for separate robots.
 
 The plugin exports `wolf_controller/WolfController` as a
 `controller_interface::ControllerInterface`. ROS 1 sources, build branches and
