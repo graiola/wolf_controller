@@ -7,12 +7,19 @@ changes. Starting the controller alone keeps the WPG workflow.
 
 ## Combined ROS 2 bringup
 
-The robot entrypoint starts the controller and planner together by default:
+The robot entrypoint starts the controller and planner together by default.
+After building the compiled application image through
+[wolf-setup](https://github.com/graiola/wolf-setup), run it from that checkout:
 
 ```bash
-source install/setup.bash
-ros2 launch spot_description controller.launch.xml robot_name:=spot1
+./run_docker.sh --gui -- ros2 launch spot_description controller.launch.xml robot_name:=spot1
 ```
+
+The image entrypoint loads the installed workspace and numerical environment.
+The ROS commands elsewhere in this document run inside that application
+container; `./run_docker.sh` opens an interactive shell. Source changes are
+compiled during image construction, with native development checks performed
+inside a prepared builder/development container.
 
 `launch_planner` and `planner_autostart` default to `true`. Passing
 `launch_planner:=false` selects controller-only bringup without resolving or

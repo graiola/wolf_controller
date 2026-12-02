@@ -3,21 +3,27 @@
 ROS 2 `ros2_control` plugin for WoLF quadrupeds. The supported workspace targets
 ROS 2 Jazzy. Normal robot bringup pairs the controller with `wolf_planner`;
 MPC uses the same joint/IMU interfaces, whole-body solver and robot command
-authority. An explicit controller-only installation keeps WPG available.
+authority. An explicit controller-only image build keeps WPG available.
 
 ## Build and launch
 
-Use the default [wolf-setup](https://github.com/graiola/wolf-setup) installation
-to build the coordinated controller, planner and descriptions. Source its one
-workspace environment, then launch the robot:
+Use [wolf-setup](https://github.com/graiola/wolf-setup) to compile the coordinated
+controller, planner and descriptions into the `wolf-app:jazzy` Docker image.
+From a setup checkout, build the image and launch the robot:
 
 ```bash
-source install/setup.bash
-ros2 launch spot_description controller.launch.xml robot_name:=spot1
+./install.sh
+./run_docker.sh --gui -- ros2 launch spot_description controller.launch.xml robot_name:=spot1
 # Go1 and Vision60 use the same interface:
-ros2 launch go1_description controller.launch.xml robot_name:=go1
-ros2 launch vision60_description controller.launch.xml robot_name:=vision60
+./run_docker.sh --gui -- ros2 launch go1_description controller.launch.xml robot_name:=go1
+./run_docker.sh --gui -- ros2 launch vision60_description controller.launch.xml robot_name:=vision60
 ```
+
+The deployed image contains installed packages and numerical libraries. Its
+entrypoint loads the installed ROS environment; startup does not compile a
+workspace. WoLF deployment uses Docker images, with no WoLF Debian package or
+host ROS workspace installation. See setup's README for image build options,
+prepared offline inputs and the Linux X11 setup required by `--gui`.
 
 The robot launch starts both processes in the same namespace and clock. The
 planner model is exported from the selected robot description, including its
@@ -35,7 +41,7 @@ required reference streams.
 | `use_sim_time` | `true` | Share simulation time across the controller and planner |
 | `sensors` | Robot-specific | Use the same physical sensor payload in both models |
 
-With a `wolf-setup --controller-only` installation, pass
+When building through setup's `./install.sh --controller-only` option, pass
 `launch_planner:=false`; the launch then does not resolve or import the planner.
 The controller and planner packages retain independent dependency graphs, and
 the default setup supplies their combined runtime closure. The generic

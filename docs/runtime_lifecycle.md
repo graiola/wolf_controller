@@ -121,6 +121,11 @@ response or a posture callback.
 
 ## Native validation
 
+Run these source-build checks inside a prepared builder/development container.
+Normal deployment uses the compiled `wolf-app:jazzy` image from
+[wolf-setup](https://github.com/graiola/wolf-setup); the runtime image has no
+source workspace or colcon build tree.
+
 The package registers pure MPC contract, installed-plugin lifecycle and launch
 regressions with CTest. The plugin test loads the installed plugin through
 `pluginlib`, so a missing export or library dependency fails the test. Optional
