@@ -14,8 +14,9 @@ workspace environment, then launch the robot:
 ```bash
 source install/setup.bash
 ros2 launch spot_description controller.launch.xml robot_name:=spot1
-# Go1 uses the same interface:
+# Go1 and Vision60 use the same interface:
 ros2 launch go1_description controller.launch.xml robot_name:=go1
+ros2 launch vision60_description controller.launch.xml robot_name:=vision60
 ```
 
 The robot launch starts both processes in the same namespace and clock. The
@@ -48,6 +49,17 @@ Only one WoLF core may be configured in a process. Multiple namespaces or
 controller managers inside the same Gazebo process do not isolate core state;
 use separate simulator/controller processes for separate robots.
 
+For a Tactix-owned Vision60 simulator, add
+`gazebo:=false spawn_robot:=false bridge_sensors:=false robot_description_gazebo:=true`. The common launcher
+still uploads the required simulator/control/IMU model, and the external owner
+retains world, spawning and bridge authority. `robot_description_gazebo` includes
+simulator interfaces in the robot-state publisher's published model; it defaults
+to true for Vision60 and false for Spot/Go1. The planner always exports its
+simulator-free physical model. Vision60 selects local frame IDs
+on namespaced TF topics; the generic `frame_prefix` and `namespace_tf` options
+preserve the existing Spot/Go1 defaults. Controller YAML is resolved into a
+separate output file, including its parent directories on a fresh installation.
+
 The plugin exports `wolf_controller/WolfController` as a
 `controller_interface::ControllerInterface`. ROS 1 sources, build branches and
 plugin exports, and the RT GUI/logger integrations have been removed. RViz and
@@ -58,5 +70,6 @@ exports do not require RViz, Qt or Ogre.
 The [MPC transport contract](docs/mpc_ros2_contract.md) documents observation
 layout, reference readiness, frame conventions and planner bringup. The
 [runtime lifecycle contract](docs/runtime_lifecycle.md) documents initialization,
-teardown, command arbitration and the native validation commands. Vision60
-bringup is owned by its robot-description package and Tactix's Nav2 provider.
+teardown, command arbitration and the native validation commands. Vision60 is a
+data-focused package in `wolf_descriptions` using the same launch/model helpers;
+Tactix's Nav2 provider owns its navigation process and integration.

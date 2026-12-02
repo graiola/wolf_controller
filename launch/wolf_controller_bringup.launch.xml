@@ -2,9 +2,12 @@
 <launch>
 
     <!-- Robot related arguments -->
-    <arg name="robot_model"        default="spot"  description="robot description package prefix (spot/go1; robot-specific bringup may add models)"/>
+    <arg name="robot_model"        default="spot"  description="robot description package prefix (spot/go1/vision60)"/>
     <arg name="robot_name"         default=""      description="robot namespace"/>
     <arg name="sensors"            default="false" description="activate robot's sensors"/>
+    <arg name="frame_prefix" default="$(eval '\'$(var robot_name)/\' if \'$(var robot_name)\' else \'\'')" description="prefix for robot-state-publisher frame IDs"/>
+    <arg name="namespace_tf" default="false" description="publish local TF on the robot namespace instead of global TF topics"/>
+    <arg name="robot_description_gazebo" default="false" description="include simulator/control interfaces on RSP's robot_description topic for external spawning"/>
     <arg name="period"             default="0.001" description="controller period"/>
     <arg name="arm_name"           default=""      description="[kinova]"/>
     <arg name="max_vel_x"          default="0.8"   description="maximum linear velocity x" />
@@ -28,6 +31,8 @@
     <arg name="sim_world_name" default="$(var world_name)" description="shared Gazebo Sim world name for service resolution"/>
     <arg name="transport_msg_prefix" default="gz" description="Gazebo transport message namespace prefix"/>
     <arg name="load_global_gazebo_systems" default="false" description="load global sensor systems only when the custom world does not provide them"/>
+    <arg name="bridge_sensors" default="true" description="start sensor bridges; false when an external simulator owns them"/>
+    <arg name="sensor_bridge_config" default="" description="optional robot-owned ros_gz_bridge YAML; empty uses the shared default topics"/>
 
     <!-- GUI related arguments -->
     <arg name="gazebo_gui"      default="true"  description="start Gazebo Sim GUI"/>
@@ -96,6 +101,8 @@
     <group>
     <push-ros-namespace namespace="$(var robot_name)"/>
     <set_parameter name="use_sim_time" value="$(var use_sim_time)"/>
+    <set_remap from="/tf" to="tf" if="$(var namespace_tf)"/>
+    <set_remap from="/tf_static" to="tf_static" if="$(var namespace_tf)"/>
 
         <!-- Load the robot description and Gazebo Sim -->
         <group if="$(var gazebo)">
@@ -116,6 +123,8 @@
                 <arg name="transport_msg_prefix" value="$(var transport_msg_prefix)"/>
                 <arg name="load_global_gazebo_systems" value="$(var load_global_gazebo_systems)"/>
                 <arg name="controller_params_file" value="$(var controller_params_file)"/>
+                <arg name="bridge_sensors" value="$(var bridge_sensors)"/>
+                <arg name="sensor_bridge_config" value="$(var sensor_bridge_config)"/>
             </include>
         </group>
         <group unless="$(var gazebo)">
@@ -138,6 +147,8 @@
                 <arg name="transport_msg_prefix" value="$(var transport_msg_prefix)"/>
                 <arg name="load_global_gazebo_systems" value="$(var load_global_gazebo_systems)"/>
                 <arg name="controller_params_file" value="$(var controller_params_file)"/>
+                <arg name="bridge_sensors" value="$(var bridge_sensors)"/>
+                <arg name="sensor_bridge_config" value="$(var sensor_bridge_config)"/>
             </include>
         </group>
 
@@ -156,9 +167,9 @@
 
         <!-- Convert joint states to TF transforms for rviz, etc -->
         <node name="robot_state_publisher" pkg="robot_state_publisher" exec="robot_state_publisher" respawn="false" output="screen">
-            <param name="frame_prefix"      value="$(eval '\'$(var robot_name)/\' if \'$(var robot_name)\' else \'\'')" type="str"/>
+            <param name="frame_prefix"      value="$(var frame_prefix)" type="str"/>
             <param name="robot_description" value="$(command 'xacro $(find-pkg-share $(var robot_model)_description)/robots/$(var robot_model).urdf.xacro
-            sensors:=$(var sensors) period:=$(var period) arm_name:=$(var arm_name) robot_name:=$(var robot_name) floating_base_link:=false gazebo:=false simulator:=$(var simulator) controller_params_file:=$(var controller_params_file)')"/>
+            sensors:=$(var sensors) period:=$(var period) arm_name:=$(var arm_name) robot_name:=$(var robot_name) floating_base_link:=false gazebo:=$(var robot_description_gazebo) simulator:=$(var simulator) controller_params_file:=$(var controller_params_file)')"/>
         </node>
 
         <group if="$(eval '\'$(var robot_name)\' == \'\'')">

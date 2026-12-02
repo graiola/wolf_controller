@@ -19,6 +19,8 @@ from launch.utilities import perform_substitutions
 from launch_ros.actions import Node
 from launch_ros.substitutions import ExecutableInPackage, FindPackageShare
 import pytest
+import shlex
+import subprocess
 import yaml
 import xacro
 
@@ -36,6 +38,15 @@ def installed_planner():
         return planner
     except PackageNotFoundError:
         pytest.skip("optional wolf_planner is not installed; run again in the combined workspace")
+
+
+@pytest.fixture
+def vision60_share():
+    """Robot launch coverage is optional in a controller-only library build."""
+    try:
+        return Path(get_package_share_directory("vision60_description"))
+    except PackageNotFoundError:
+        pytest.skip("optional Vision60 description is not installed; run again in the combined workspace")
 
 
 def _parameters(command):
@@ -65,6 +76,8 @@ def expand(monkeypatch, tmp_path):
     nodes = {}
     package_lookups = []
     processes = []
+    real_graph = {"enabled": False}
+    command_perform = Command.perform
     description = tmp_path / "wolf_description_utils"
     (description / "launch").mkdir(parents=True)
     (description / "launch" / "world.launch.xml").write_text("<launch/>")
@@ -89,21 +102,27 @@ def expand(monkeypatch, tmp_path):
             # The real installed launch and configuration are the integration boundary.
             return get_package_share_directory(package)
         if package == "wolf_description_utils":
-            return str(description)
+            return get_package_share_directory(package) if real_graph["enabled"] else str(description)
         if package.endswith("_description"):
-            return str(tmp_path / package)
+            return get_package_share_directory(package) if real_graph["enabled"] else str(tmp_path / package)
         raise AssertionError(f"Unexpected package lookup: {package}")
 
     def xacro_output(substitution, context):
         command = perform_substitutions(context, substitution.command)
         assert command.startswith("xacro ")
         assert "floating_base_link:=false" in command
-        assert "gazebo:=false" in command
-        return '<robot name="launch_test"/>'
+        expected = context.launch_configurations.get("robot_description_gazebo", "false")
+        assert "gazebo:=" + expected in command
+        return command_perform(substitution, context) if real_graph['enabled'] else '<robot name="launch_test"/>'
 
     def capture_process(action, context):
         if not isinstance(action, Node):
             processes.append([perform_substitutions(context, item) for item in action.cmd])
+            if real_graph["enabled"]:
+                command = shlex.split(" ".join(processes[-1]))
+                assert "replace_yaml_placeholders.py" in command[1]
+                result = subprocess.run(command, capture_output=True, text=True)
+                assert result.returncode == 0, result.stderr
             return None
         executable = action.cmd[0][0]
         assert isinstance(executable, ExecutableInPackage)
@@ -121,6 +140,11 @@ def expand(monkeypatch, tmp_path):
             "executable_path": executable.perform(context)
             if package in ("wolf_controller", "wolf_planner") else None,
         }
+        if real_graph["enabled"] and package == "wolf_description_utils" and name == "description_loader":
+            params = nodes[action.node_name]["parameters"]
+            mappings = {key: str(value).lower() if isinstance(value, bool) else str(value)
+                        for key, value in params.items() if key not in ("input_name", "output_name", "use_sim_time")}
+            nodes[action.node_name]["description"] = xacro.process_file(params["input_name"], mappings=mappings).toxml()
         if package == "wolf_planner":
             # The launch owns and removes the exported model on shutdown.
             nodes[action.node_name]["urdf"] = Path(
@@ -133,7 +157,10 @@ def expand(monkeypatch, tmp_path):
     monkeypatch.setattr(ExecuteProcess, "execute", capture_process)
     monkeypatch.setattr(TimerAction, "__init__", immediate_timer)
 
-    def run(entrypoint=None, **arguments):
+    def run(entrypoint=None, real=False, **arguments):
+        real_graph["enabled"] = real
+        if real:
+            arguments.setdefault("controller_params_file", str(tmp_path / "fresh/fleet/vision60/controller.yaml"))
         service = LaunchService(noninteractive=True)
         context = service.context
         context.launch_configurations.update(arguments)
@@ -220,7 +247,7 @@ def test_paired_defaults_use_the_robot_owned_model(expand, installed_planner):
         ("task_file", "task.info"),
         ("reference_file", "reference.info"), ("gait_file", "gait.info"),
     ):
-        assert params[name] == str(config / filename)
+        assert Path(params[name]).resolve() == (config / filename).resolve()
         assert Path(params[name]).is_file()
     assert params["autostart"] is True
     assert not Path(params["urdf_file"]).exists()  # Launch shutdown cleaned its temporary export.
@@ -300,3 +327,125 @@ def test_robot_entrypoint_controller_only(expand, robot):
     assert "/wolf_controller_spawner" in nodes
     assert not any(node["package"] == "wolf_planner" for node in nodes.values())
     assert "wolf_planner" not in lookups
+
+
+@pytest.mark.parametrize("robot_name", ["", "fleet/vision60"])
+@pytest.mark.parametrize("sensors", ["false", "true"])
+@pytest.mark.parametrize("use_sim_time", ["false", "true"])
+def test_vision60_external_simulator_uses_common_model_and_parameter_pipeline(
+        expand, installed_planner, vision60_share, robot_name, sensors, use_sim_time):
+    """Evaluate every include, expand real xacro and actually resolve fresh YAML.
+
+    Gazebo/ROS processes are only recorded; the external simulator remains the
+    owner of spawning, sensor bridges and the controller-manager process.
+    """
+    share = vision60_share
+    nodes, _, processes = expand(
+        entrypoint=share / "launch/controller.launch.xml", real=True,
+        robot_name=robot_name, sensors=sensors, use_sim_time=use_sim_time,
+        gazebo="false", spawn_robot="false", bridge_sensors="false",
+    )
+    prefix = "/" + robot_name if robot_name else ""
+    assert len(processes) == 1  # Actual parameter generation, never a posture request.
+    assert not any(node["package"] == "ros_gz_bridge" for node in nodes.values())
+    assert not any(node["executable"] in ("go0", "gz_world", "ros2_control_node", "keyboard_node")
+                   for node in nodes.values())
+    for node in nodes.values():
+        assert node["namespace"] == "/" + robot_name
+        assert node["parameters"]["use_sim_time"] is (use_sim_time == "true")
+    state_publisher = nodes[prefix + "/robot_state_publisher"]
+    assert state_publisher["parameters"]["frame_prefix"] == ""
+    assert ("/tf", "tf") in state_publisher["remappings"]
+    assert ("/tf_static", "tf_static") in state_publisher["remappings"]
+    planner = nodes[prefix + "/wolf_planner"]
+    assert planner["parameters"]["autostart"] is True
+    assert planner["parameters"]["allow_goal_commands"] is False
+    assert planner["parameters"]["velocity_gait"] == "trot"
+    assert planner["parameters"]["planning_frame"] == "world"
+    assert Path(planner["parameters"]["task_file"]).resolve() == (
+        Path(get_package_share_directory("wolf_planner")) / "config/robots/vision60/task.info").resolve()
+    for spawner in ("joint_state_broadcaster_spawner", "wolf_controller_spawner"):
+        command = nodes[prefix + "/" + spawner]["command"]
+        assert command[command.index("-c") + 1] == prefix + "/controller_manager"
+
+    simulated = ET.fromstring(nodes[prefix + "/gazebo_robot_description"]["description"])
+    controlled = ET.fromstring(nodes[prefix + "/robot_description"]["description"])
+    planned = ET.fromstring(planner["urdf"])
+    published = ET.fromstring(state_publisher["parameters"]["robot_description"])
+    assert len(simulated.findall("ros2_control")) == 1
+    assert simulated.find(".//sensor[@name='imu'][@type='imu']") is not None
+    assert simulated.find("joint[@type='floating']") is None
+    assert controlled.find("joint[@type='floating']") is not None
+    # C2 spawns from RSP's actual robot_description topic, so that published
+    # model must carry simulator interfaces as well as the pure physical tree.
+    assert len(published.findall("ros2_control")) == 1
+    assert published.find(".//sensor[@name='imu'][@type='imu']") is not None
+    assert planned.find("ros2_control") is None and planned.find("gazebo") is None
+    for model in (planned, published):
+        assert model.find("joint[@type='floating']") is None
+        for tag in ("link", "joint"):
+            expected = {item.get("name"): ET.canonicalize(ET.tostring(item), strip_text=True)
+                        for item in simulated.findall(tag)}
+            actual = {item.get("name"): ET.canonicalize(ET.tostring(item), strip_text=True)
+                      for item in model.findall(tag)}
+            assert actual == expected
+    assert sum(float(mass.get("value")) for mass in planned.findall("link/inertial/mass")) == pytest.approx(
+        49.91 if sensors == "true" else 48.8)
+    plugin = simulated.find("gazebo/plugin[@name='gz_ros2_control::GazeboSimROS2ControlPlugin']")
+    assert plugin.findtext("robot_param_node") == "gazebo_robot_description"
+    assert plugin.findtext("robot_param") == "description"
+    assert [item.text for item in plugin.findall("ros/remapping")][:2] == ["/tf:=tf", "/tf_static:=tf_static"]
+    resolved = yaml.safe_load(Path(plugin.findtext("parameters")).read_text())
+    controller_params = resolved["/**/wolf_controller"]["ros__parameters"]
+    assert resolved["/**/controller_manager"]["ros__parameters"]["update_rate"] == 250
+    assert controller_params["period"] == 0.004
+    assert controller_params["tf_prefix"] == "/" and controller_params["odom_topic"] == "odom"
+    assert controller_params["input_device"] == "none"
+    assert controller_params["gains"]["com"]["Kp"]["x"] == 150.0
+    assert controller_params["gains"]["waist"]["weight"] == 80.0
+    assert not Path(planner["parameters"]["urdf_file"]).exists()
+
+
+@pytest.mark.parametrize("sensors", ["false", "true"])
+def test_vision60_owned_simulation_bridges_match_selected_sensors(expand, installed_planner, vision60_share, sensors):
+    share = vision60_share
+    nodes, _, _ = expand(entrypoint=share / "launch/controller.launch.xml", real=True,
+                         robot_name="vision60", sensors=sensors)
+    assert "/vision60/sim_world" in nodes
+    assert "/vision60/spawn_robot" in nodes
+    assert "/vision60/clock_bridge" in nodes
+    bridge = nodes["/vision60/sensor_bridge"]
+    assert bridge["parameters"]["expand_gz_topic_names"] is True
+    assert bridge["namespace"] == "/vision60"
+    config = yaml.safe_load(Path(bridge["parameters"]["config_file"]).read_text())
+    expected = {"imu/data"}
+    if sensors == "true":
+        expected |= {"scan", "scan/points", "gps/fix", "camera/front/image_raw", "camera/front/camera_info"}
+    assert {item["ros_topic_name"] for item in config} == expected
+    assert all(item["ros_topic_name"] == item["gz_topic_name"] and item["direction"] == "GZ_TO_ROS"
+               for item in config)
+
+
+def test_vision60_controller_only_keeps_physical_control_model_without_planner_lookup(expand, vision60_share):
+    share = vision60_share
+    nodes, lookups, _ = expand(entrypoint=share / "launch/controller.launch.xml", real=True,
+                             robot_name="vision60", launch_planner="false", gazebo="false",
+                             spawn_robot="false", bridge_sensors="false")
+    assert "wolf_planner" not in lookups
+    assert not any(node["package"] == "wolf_planner" for node in nodes.values())
+    model = ET.fromstring(nodes["/vision60/gazebo_robot_description"]["description"])
+    assert model.find("ros2_control") is not None
+    assert model.find(".//sensor[@name='imu'][@type='imu']") is not None
+    assert "/vision60/wolf_controller_spawner" in nodes
+
+
+def test_vision60_can_explicitly_publish_geometry_for_a_non_gazebo_consumer(expand, vision60_share):
+    share = vision60_share
+    nodes, _, _ = expand(entrypoint=share / "launch/controller.launch.xml", real=True,
+                         launch_planner="false", gazebo="false", spawn_robot="false",
+                         bridge_sensors="false", robot_description_gazebo="false")
+    published = ET.fromstring(nodes["/robot_state_publisher"]["parameters"]["robot_description"])
+    assert published.find("ros2_control") is None and published.find("gazebo") is None
+    simulator = ET.fromstring(nodes["/gazebo_robot_description"]["description"])
+    assert simulator.find("ros2_control") is not None
+    assert simulator.find(".//sensor[@name='imu'][@type='imu']") is not None
