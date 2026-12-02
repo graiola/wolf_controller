@@ -9,7 +9,7 @@ find_package(ament_cmake REQUIRED)
 set(dependencies
   builtin_interfaces controller_interface geometry_msgs hardware_interface
   nav_msgs pluginlib rclcpp rclcpp_lifecycle realtime_tools sensor_msgs std_srvs
-  tf2 tf2_eigen tf2_ros rviz_visual_tools wolf_controller_core
+  tf2 tf2_eigen tf2_ros wolf_controller_core
   wolf_controller_utils wolf_estimation wolf_msgs wolf_wbid)
 foreach(dependency IN LISTS dependencies)
   find_package(${dependency} REQUIRED)
@@ -22,6 +22,9 @@ target_include_directories(wolf_controller PUBLIC
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(wolf_controller ${dependencies})
 
+# Visualization is a separate executable. Keep its GUI/runtime dependencies
+# out of the controller plugin hosted by a headless controller manager.
+find_package(rviz_visual_tools REQUIRED)
 add_executable(plot_node src/ros2/plot_node.cpp)
 ament_target_dependencies(plot_node
   builtin_interfaces geometry_msgs rclcpp rviz_visual_tools sensor_msgs wolf_msgs)
