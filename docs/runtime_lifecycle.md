@@ -100,6 +100,12 @@ emergency stop and cannot replay when updates resume. A lifecycle change or
 controller anomaly interrupts the wait with failure. This preserves Tactix's
 90 s bounded Trigger-service completion contract.
 
+Requests made while ANOMALY is published are rejected before queue admission,
+so a rejected posture request cannot replay after the fault clears. Each fault
+update resets posture to DOWN before exposing IDLE. A fresh stand-up admitted
+after that visible IDLE transition survives the pending fault-exit callback;
+callers do not need an extra settling cycle before submitting it.
+
 Other setters and `set_control_mode` report **admission**, with application on the
 next update. Callers must observe `controller_state.current_mode` to confirm
 adoption. `MPC` and `EXT` are equivalent guarded requests: both require current
@@ -140,6 +146,10 @@ The command-routing fixture explicitly places the core in ACTIVE to test the
 production input handlers and selected-Twist publisher. It proves normal and
 priority commands, a zero stop lease, timeout, invalid input, and fresh-command
 rearming; it does not prove a physical stand-up transition or walking stability.
+Its fault-rearm regression also uses the real DDS services and wrapper queue
+while advancing the actual state machine one tick at a time: rejected fault
+requests must not replay, and fresh IDLE requests must reach INIT without being
+erased by the deferred fault exit.
 The optional planner launch tests skip when `wolf_planner` is absent, keeping
 controller-only builds independent of the MPC numerical dependency closure.
 Run them again in the complete planner workspace.

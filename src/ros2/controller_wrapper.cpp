@@ -680,6 +680,14 @@ bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::
     response->message = "Controller inactive or another transition is in progress";
     return false;
   }
+  // A request reported rejected during a fault must never remain queued for
+  // later application after IDLE. Runtime faults still invalidate generations
+  // and interrupt operations admitted before the fault became observable.
+  if (observed_state_.load(std::memory_order_acquire) == wolf_controller::StateMachine::ANOMALY) {
+    response->success = false;
+    response->message = "Controller fault active; wait for IDLE before requesting a transition";
+    return false;
+  }
   const auto generation = reference_generation_.load(std::memory_order_acquire);
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::duration_cast<std::chrono::steady_clock::duration>(

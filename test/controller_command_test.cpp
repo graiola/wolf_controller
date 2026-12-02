@@ -35,6 +35,79 @@ struct Spinner {
   }
   ~Spinner() { executor.cancel(); thread.join(); }
 };
+
+void checkFaultRearm(wolf_controller::ControllerCore& core, ControllerRosWrapper& wrapper,
+                    const rclcpp_lifecycle::LifecycleNode::SharedPtr& node,
+                    const rclcpp::Node::SharedPtr& client) {
+  using Trigger = std_srvs::srv::Trigger;
+  using State = wolf_controller::StateMachine;
+  using Core = wolf_controller::ControllerCore;
+  auto up = client->create_client<Trigger>("wolf_controller/stand_up");
+  auto emergency = client->create_client<Trigger>("wolf_controller/emergency_stop");
+  require(up->wait_for_service(3s) && emergency->wait_for_service(3s), "Rearm services not discovered");
+  auto* state = core.getStateMachine();
+  const auto publish = [&] { wrapper.publish(node->now(), rclcpp::Duration::from_seconds(0.005)); };
+  const auto fault = [&] {
+    auto response = emergency->async_send_request(std::make_shared<Trigger::Request>());
+    require(response.wait_for(1s) == std::future_status::ready && response.get()->success,
+            "Emergency service did not admit the deterministic fault");
+    wrapper.updateExternalReferences();
+    require(state->getCurrentState() == State::ANOMALY, "Control thread did not apply emergency stop");
+    publish();
+  };
+
+  // Hold the real state machine between updates to make the public-service
+  // ordering deterministic. These checks do not claim a physical stand-up.
+  try {
+    core.standUp(false);
+    fault();
+    auto rejected = up->async_send_request(std::make_shared<Trigger::Request>());
+    require(rejected.wait_for(1s) == std::future_status::ready && !rejected.get()->success,
+            "Stand-up was accepted while ANOMALY was published");
+    state->updateStateMachine(0.005);
+    require(state->getCurrentState() == State::IDLE && state->getPreviousState() == State::ANOMALY,
+            "Fault did not expose the pending IDLE transition");
+    publish();
+    // A request already reported rejected must not remain in the queue and
+    // become actionable after the fault has cleared.
+    wrapper.updateExternalReferences();
+    const bool rejected_did_not_replay = core.getPosture() == Core::posture_t::DOWN;
+    std::cout << "FAULT_REARM rejected_request_not_replayed=" << rejected_did_not_replay << '\n';
+    core.standUp(false);  // Isolate the next ordering case even on the failing baseline.
+    state->updateStateMachine(0.005);
+
+    fault();
+    state->updateStateMachine(0.005);
+    require(state->getCurrentState() == State::IDLE && state->getPreviousState() == State::ANOMALY,
+            "Fresh rearm did not start in the deferred fault-exit window");
+    publish();
+    auto fresh = up->async_send_request(std::make_shared<Trigger::Request>());
+    const auto admission_deadline = Clock::now() + 1s;
+    while (core.getPosture() != Core::posture_t::UP && Clock::now() < admission_deadline) {
+      // Apply the actual queued service command without consuming the pending
+      // ANOMALY exit. This is the plugin's apply-commands-before-core ordering.
+      wrapper.updateExternalReferences();
+      std::this_thread::sleep_for(2ms);
+    }
+    require(core.getPosture() == Core::posture_t::UP, "Fresh stand-up never reached the control thread");
+    require(fresh.wait_for(0ms) != std::future_status::ready, "Stand-up acknowledged admission as completion");
+    state->updateStateMachine(0.005);
+    const bool fresh_survived_exit = state->getCurrentState() == State::INIT &&
+                                    core.getPosture() == Core::posture_t::UP;
+    std::cout << "FAULT_REARM fresh_idle_request_survived_exit=" << fresh_survived_exit << '\n';
+    // Interrupt the intentionally incomplete operation before joining executor
+    // threads, on both passing and failing baselines.
+    wrapper.setActive(false);
+    require(fresh.wait_for(1s) == std::future_status::ready && !fresh.get()->success,
+            "Incomplete rearm operation did not release on deactivation");
+    require(rejected_did_not_replay, "Rejected fault-state stand-up replayed after IDLE");
+    require(fresh_survived_exit, "Deferred fault exit erased a fresh stand-up after visible IDLE");
+  } catch (...) {
+    wrapper.setActive(false);
+    throw;
+  }
+}
+
 void test(const std::string& urdf, const std::string& srdf) {
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("wolf_controller", "/routing_gate");
   wolf_controller_utils::ScopedLocalControllerParamNode scope(node);
@@ -43,6 +116,14 @@ void test(const std::string& urdf, const std::string& srdf) {
   node->declare_parameter("default_base_linear_velocity", 0.5);
   node->declare_parameter("default_base_linear_velocity_y", 0.25);
   node->declare_parameter("default_base_angular_velocity", 0.4);
+  node->declare_parameter("service_completion_timeout", 2.0);
+  // Fault/rearm checks publish the real task telemetry, as configured by the
+  // production plugin before constructing its ROS wrapper.
+  {
+    auto parameter_client = std::make_shared<rclcpp::Node>("parameter_client", "/routing_gate");
+    Spinner parameter_services(node, parameter_client);
+    core.getIDProblem()->init("routing_gate", 0.005);
+  }
   ControllerRosWrapper wrapper(node, &core);
   DevicesHandler devices;
   devices.addDevice(DevicesHandler::HIGH, std::make_shared<TwistHandler>(node, &core, "wolf_controller/priority_twist"));
@@ -130,6 +211,7 @@ void test(const std::string& urdf, const std::string& srdf) {
   await_selected(0.0, 0.0, 0.0, "Reactivation replayed a previous activation's command");
   navigation->publish(nav);
   await_selected(0.2, 0.1, 0.0, "Fresh command after reactivation was not forwarded");
+  checkFaultRearm(core, wrapper, node, client);
   wrapper.setActive(false); devices.reset(); node->deactivate();
 }
 }  // namespace
@@ -139,7 +221,7 @@ int main(int argc, char** argv) {
     require(argc == 3, "Usage: controller_command_test robot.urdf robot.srdf");
     test(read(argv[1]), read(argv[2]));
     rclcpp::shutdown();
-    std::cout << "Native DDS command selection, priority zero stop, timeout, bounds and rearm passed\n";
+    std::cout << "Native DDS command selection, priority zero stop, timeout, bounds and fault-rearm ordering passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
