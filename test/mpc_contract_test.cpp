@@ -36,7 +36,7 @@ int main() {
   require(state == accepted, "Invalid commands changed the accepted schedule");
 
   require(!contactReferenceExpired(false, true, 10.0, 0.25), "WPG must not be stopped by old MPC data");
-  require(!contactReferenceExpired(true, false, 10.0, 0.25), "Legacy EXT has no adopted contact stream");
+  require(contactReferenceExpired(true, false, 10.0, 0.25), "Missing contact stream did not stop EXT");
   require(!contactReferenceExpired(true, true, 0.1, 0.25), "Fresh command rejected");
   require(contactReferenceExpired(true, true, 0.251, 0.25), "Stale active MPC command did not stop");
   require(contactReferenceExpired(true, true, -1.0, 0.25), "Clock reversal not rejected");
@@ -54,8 +54,8 @@ int main() {
           "An active EXT command was not stopped after one reference expired");
   require(referenceWatchdogAction(false, false, true, false, false) == WatchdogAction::None,
           "Stopped WPG was treated as active MPC");
-  require(referenceWatchdogAction(true, true, false, false, false) == WatchdogAction::None,
-          "A legacy EXT client without adopted MPC contacts changed behavior");
+  require(referenceWatchdogAction(true, true, false, false, false) == WatchdogAction::StopActive,
+          "EXT without adopted MPC contacts bypassed the watchdog");
   require(referenceWatchdogAction(true, true, true, true, true) == WatchdogAction::None,
           "Fresh references triggered the watchdog");
   std::cout << "MPC contract tests passed\n";

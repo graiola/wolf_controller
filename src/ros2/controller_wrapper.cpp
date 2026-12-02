@@ -16,18 +16,44 @@
 
 
 ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::SharedPtr controller_node, wolf_controller::ControllerCore* const controller_ptr)
+  : controller_(controller_ptr)
 {
-  controller_ = controller_ptr;
+  try {
+    initialize(controller_node);
+  } catch (...) {
+    // Services may already be visible to another executor thread when a later
+    // endpoint fails to construct. Drain them before member destruction.
+    active_.store(false, std::memory_order_release);
+    completion_changed_.notify_all();
+    callback_gate_->close();
+    throw;
+  }
+}
 
+void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::SharedPtr& controller_node)
+{
+  auto* const controller_ptr = controller_;
   // Init
   base_rpy_.fill(0.0);
   base_rpy_prev_.fill(0.0);
 
   // Set some ROS2 params
-  controller_node->declare_parameter<std::string>("robot_base_name", controller_ptr->getRobotModel()->getBaseLinkName());
-  controller_node->declare_parameter<std::vector<std::string>>("robot_foot_names", controller_ptr->getRobotModel()->getFootNames());
-  controller_node->declare_parameter<std::vector<std::string>>("robot_arm_names", controller_ptr->getRobotModel()->getArmNames());
-  controller_node->declare_parameter<std::string>("robot_imu_name", controller_ptr->getRobotModel()->getImuSensorName());
+  if (!controller_node->has_parameter("robot_base_name"))
+    controller_node->declare_parameter<std::string>("robot_base_name", controller_ptr->getRobotModel()->getBaseLinkName());
+  else
+    controller_node->set_parameter(rclcpp::Parameter("robot_base_name", controller_ptr->getRobotModel()->getBaseLinkName()));
+  if (!controller_node->has_parameter("robot_foot_names"))
+    controller_node->declare_parameter<std::vector<std::string>>("robot_foot_names", controller_ptr->getRobotModel()->getFootNames());
+  else
+    controller_node->set_parameter(rclcpp::Parameter("robot_foot_names", controller_ptr->getRobotModel()->getFootNames()));
+  if (!controller_node->has_parameter("robot_arm_names"))
+    controller_node->declare_parameter<std::vector<std::string>>("robot_arm_names", controller_ptr->getRobotModel()->getArmNames());
+  else
+    controller_node->set_parameter(rclcpp::Parameter("robot_arm_names", controller_ptr->getRobotModel()->getArmNames()));
+  if (!controller_node->has_parameter("robot_imu_name"))
+    controller_node->declare_parameter<std::string>("robot_imu_name", controller_ptr->getRobotModel()->getImuSensorName());
+  else
+    controller_node->set_parameter(rclcpp::Parameter("robot_imu_name", controller_ptr->getRobotModel()->getImuSensorName()));
   if (!controller_node->has_parameter("mpc_contract_version"))
     controller_node->declare_parameter<int>("mpc_contract_version", 2);
   if (!controller_node->has_parameter("mpc_world_frame"))
@@ -128,35 +154,34 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
                 controller_node->get_namespace(), min_base_pitch);
   }
 
-  double default_base_linear_velocity, default_base_linear_velocity_x, default_base_linear_velocity_y, default_base_linear_velocity_z;
-  default_base_linear_velocity = default_base_linear_velocity_x = default_base_linear_velocity_y = default_base_linear_velocity_z = 0.5; // [m/s]
-  controller_node->get_parameter("default_base_linear_velocity", default_base_linear_velocity);
-  if (controller_node->get_parameter("default_base_linear_velocity", default_base_linear_velocity)) {
-    default_base_linear_velocity_x = default_base_linear_velocity_y = default_base_linear_velocity_z = default_base_linear_velocity;
-  } else {
-    RCLCPP_WARN(controller_node->get_logger(), "No default_base_linear_velocity given in namespace %s, looking for default_base_linear_velocity_[x,y,z].",
-                controller_node->get_namespace());
-    controller_node->get_parameter("default_base_linear_velocity_x", default_base_linear_velocity_x);
-    controller_node->get_parameter("default_base_linear_velocity_y", default_base_linear_velocity_y);
-    controller_node->get_parameter("default_base_linear_velocity_z", default_base_linear_velocity_z);
-    RCLCPP_WARN(controller_node->get_logger(), "No default_base_linear_velocity_[x,y,z] given in namespace %s, using a default value of %f.",
-                controller_node->get_namespace(), default_base_linear_velocity);
-  }
-
-  double default_base_angular_velocity, default_base_angular_velocity_roll, default_base_angular_velocity_pitch, default_base_angular_velocity_yaw;
-  default_base_angular_velocity = default_base_angular_velocity_roll = default_base_angular_velocity_pitch = default_base_angular_velocity_yaw = 0.5; // [rad/s]
-  controller_node->get_parameter("default_base_angular_velocity", default_base_angular_velocity);
-  if (controller_node->get_parameter("default_base_angular_velocity", default_base_angular_velocity)) {
-    default_base_angular_velocity_roll = default_base_angular_velocity_pitch = default_base_angular_velocity_yaw = default_base_angular_velocity;
-  } else {
-    RCLCPP_WARN(controller_node->get_logger(), "No default_base_angular_velocity given in namespace %s, looking for default_base_angular_velocity_[roll,pitch,yaw].",
-                controller_node->get_namespace());
-    controller_node->get_parameter("default_base_angular_velocity_roll", default_base_angular_velocity_roll);
-    controller_node->get_parameter("default_base_angular_velocity_pitch", default_base_angular_velocity_pitch);
-    controller_node->get_parameter("default_base_angular_velocity_yaw", default_base_angular_velocity_yaw);
-    RCLCPP_WARN(controller_node->get_logger(), "No default_base_angular_velocity_[roll,pitch,yaw] given in namespace %s, using a default value of %f.",
-                controller_node->get_namespace(), default_base_angular_velocity);
-  }
+  // A scalar is the fallback; an explicitly configured axis takes precedence.
+  // Axis defaults are NaN so auto-declaration cannot mask the scalar fallback.
+  const auto velocity_limits = [&controller_node](const std::string& kind,
+                                                  const std::array<std::string, 3>& axes) {
+    const std::string prefix = "default_base_" + kind + "_velocity";
+    double common = 0.5;
+    controller_node->get_parameter(prefix, common);
+    if (!std::isfinite(common) || common < 0.0)
+      throw std::invalid_argument(prefix + " must be finite and non-negative");
+    std::array<double, 3> limits{common, common, common};
+    for (std::size_t i = 0; i < axes.size(); ++i) {
+      double value = NAN;
+      controller_node->get_parameter(prefix + "_" + axes[i], value);
+      if (std::isnan(value)) continue;
+      if (!std::isfinite(value) || value < 0.0)
+        throw std::invalid_argument(prefix + "_" + axes[i] + " must be finite and non-negative");
+      limits[i] = value;
+    }
+    return limits;
+  };
+  const auto linear_limits = velocity_limits("linear", {"x", "y", "z"});
+  const auto angular_limits = velocity_limits("angular", {"roll", "pitch", "yaw"});
+  const double default_base_linear_velocity_x = linear_limits[0];
+  const double default_base_linear_velocity_y = linear_limits[1];
+  const double default_base_linear_velocity_z = linear_limits[2];
+  const double default_base_angular_velocity_roll = angular_limits[0];
+  const double default_base_angular_velocity_pitch = angular_limits[1];
+  const double default_base_angular_velocity_yaw = angular_limits[2];
 
   double default_friction_cones_mu = 0.7;
   if (!controller_node->get_parameter("default_friction_cones_mu", default_friction_cones_mu))
@@ -213,7 +238,7 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
   controller_node->get_parameter("regularization", regularization);
   controller_->getIDProblem()->setRegularization(regularization);
 
-  std::string qp_solver = "eiQuadProg";
+  std::string qp_solver = "qpOASES";
   if (!controller_node->get_parameter("qp_solver", qp_solver))
   {
     RCLCPP_WARN(controller_node->get_logger(),
@@ -313,7 +338,7 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
                   wolf_controller::_joints_prefix[i].c_str(), controller_node->get_namespace());
       Kd_leg_i = 1.0;
     }
-    // Keep ROS1 behavior: invalid gains (missing/NaN/Inf/negative) fall back to 1.0.
+    // Invalid gains (missing/NaN/Inf/negative) fall back to 1.0.
     if (!std::isfinite(Kp_leg_i) || !std::isfinite(Kd_leg_i) || Kp_leg_i < 0.0 || Kd_leg_i < 0.0) {
       RCLCPP_WARN(controller_node->get_logger(), "Kp_leg and Kd_leg gains must be finite and non-negative.");
       Kp_leg_i = Kd_leg_i = 1.0;
@@ -342,7 +367,7 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
                       std::to_string(i).c_str(), controller_node->get_namespace());
           Kd_arm_i = 1.0;
         }
-        // Keep ROS1 behavior: invalid gains (missing/NaN/Inf/negative) fall back to 1.0.
+        // Invalid gains (missing/NaN/Inf/negative) fall back to 1.0.
         if (!std::isfinite(Kp_arm_i) || !std::isfinite(Kd_arm_i) || Kp_arm_i < 0.0 || Kd_arm_i < 0.0) {
           RCLCPP_WARN(controller_node->get_logger(), "Kp_arm and Kd_arm gains must be finite and non-negative.");
           Kp_arm_i = Kd_arm_i = 1.0;
@@ -394,6 +419,16 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
   capture_point_pub_ = std::make_shared<realtime_tools::RealtimePublisher<wolf_msgs::msg::CapturePoint>>(capture_point_pub);
   capture_point_pub_->msg_.header.frame_id = WORLD_FRAME_NAME;
   capture_point_pub_->msg_.support_polygon.points.resize(N_LEGS);
+
+  if (!controller_node->has_parameter("planner_twist_topic"))
+    controller_node->declare_parameter<std::string>("planner_twist_topic", "wolf_planner/twist");
+  const auto planner_topic = controller_node->get_parameter("planner_twist_topic").as_string();
+  if (!planner_topic.empty()) {
+    // This stop channel remains publishable during deactivation; other
+    // diagnostics and observations follow the lifecycle publisher state.
+    auto publisher = rclcpp::create_publisher<geometry_msgs::msg::Twist>(controller_node, planner_topic, rclcpp::QoS(1));
+    selected_twist_pub_ = std::make_shared<realtime_tools::RealtimePublisher<geometry_msgs::msg::Twist>>(publisher);
+  }
 
   // Controller state
   auto controller_state_pub = controller_node->create_publisher<wolf_msgs::msg::ControllerState>("wolf_controller/controller_state", rclcpp::QoS(4));
@@ -489,8 +524,12 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
   const auto feet = model->getFootNames();
   contact_reference_sub_ = controller_node->create_subscription<wolf_msgs::msg::ContactForces>(
       "wolf_controller/reference/contacts", rclcpp::QoS(1),
-      [this, feet, logger = controller_node->get_logger()](wolf_msgs::msg::ContactForces::ConstSharedPtr msg) {
+      [this, gate = callback_gate_, feet, logger = controller_node->get_logger()](wolf_msgs::msg::ContactForces::ConstSharedPtr msg) {
+        auto lease = gate->enter();
+        if (!lease) return;
+        if (!active_.load(std::memory_order_acquire)) return;
         ContactReference reference;
+        reference.generation = reference_generation_.load(std::memory_order_acquire);
         if (!reorderContacts(feet, msg->name, msg->des_contact, reference.states)) {
           RCLCPP_WARN(logger, "Rejected invalid MPC contact reference");
           return;
@@ -501,350 +540,401 @@ ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::Shar
       });
   controller_->getRobotModel()->getJointPosition(tmp_vectorXd_);
 
-  // DDynamic reconfigure
-#ifdef DDYNAMIC_RECONFIGURE
-  ddr_server_.reset(new ddynamic_reconfigure::DDynamicReconfigure(controller_nh));
-  ddr_server_->registerVariable<bool>("stand_up",false,boost::bind(&wolf_controller::ControllerCore::standUp,controller_,_1),"stand up");
-  ddr_server_->registerVariable<bool>("activate_push_recovery",controller_->getFootholdsPlanner()->isPushRecoveryActive(),boost::bind(&wolf_controller::FootholdsPlanner::startPushRecovery,controller_->getFootholdsPlanner(),_1),"activate push recovery");
-  ddr_server_->registerVariable<bool>("activate_step_reflex",controller_->getGaitGenerator()->isStepReflexActive(),boost::bind(&wolf_controller::GaitGenerator::startStepReflex,controller_->getGaitGenerator(),_1),"activate step reflex");
-  ddr_server_->registerVariable<double>("set_duty_factor",default_duty_factor,boost::bind(&wolf_controller::ControllerCore::setDutyFactor,controller_,_1),"set duty factor",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_swing_frequency",default_swing_frequency,boost::bind(&wolf_controller::ControllerCore::setSwingFrequency,controller_,_1),"set swing frequency",0.0,6.0);
-  ddr_server_->registerVariable<double>("set_linear_vel_x",default_base_linear_velocity_x,boost::bind(&wolf_controller::ControllerCore::setBaseLinearVelocityCmdX,controller_,_1),"set linear velocity x",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_linear_vel_y",default_base_linear_velocity_y,boost::bind(&wolf_controller::ControllerCore::setBaseLinearVelocityCmdY,controller_,_1),"set linear velocity y",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_linear_vel_z",default_base_linear_velocity_z,boost::bind(&wolf_controller::ControllerCore::setBaseLinearVelocityCmdZ,controller_,_1),"set linear velocity z",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_angular_vel_roll",default_base_angular_velocity_roll,boost::bind(&wolf_controller::ControllerCore::setBaseAngularVelocityCmdRoll,controller_,_1),"set angular velocity roll",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_angular_vel_pitch",default_base_angular_velocity_pitch,boost::bind(&wolf_controller::ControllerCore::setBaseAngularVelocityCmdPitch,controller_,_1),"set angular velocity pitch",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_angular_vel_yaw",default_base_angular_velocity_yaw,boost::bind(&wolf_controller::ControllerCore::setBaseAngularVelocityCmdYaw,controller_,_1),"set angular velocity yaw",0.0,1.0);
-  ddr_server_->registerVariable<double>("push_recovery_sensibility",controller_->getFootholdsPlanner()->getPushRecoverySensibility(),boost::bind(&wolf_controller::FootholdsPlanner::setPushRecoverySensibility,controller_->getFootholdsPlanner(),_1),"push recovery sensibility",0.0,1.0);
-  //ddr_server_->registerVariable<double>("set_linear_vel",default_base_linear_velocity,boost::bind(&wolf_controller::FootholdsPlanner::setBaseLinearVelocityCmd,controller_->getFootholdsPlanner(),_1),"set linear velocity",0.0,1.0);
-  //ddr_server_->registerVariable<double>("set_angular_vel",default_base_angular_velocity,boost::bind(&wolf_controller::FootholdsPlanner::setBaseAngularVelocityCmd,controller_->getFootholdsPlanner(),_1),"set angular velocity",0.0,1.0);
-  ddr_server_->registerVariable<double>("set_step_height",default_step_height,boost::bind(&wolf_controller::FootholdsPlanner::setStepHeight,controller_->getFootholdsPlanner(),_1),"set step height",0.0,max_step_height);
-  ddr_server_->registerVariable<double>("set_contact_threshold",default_contact_threshold,boost::bind(&wolf_controller::StateEstimator::setContactThreshold,controller_->getStateEstimator(),_1),"set contact threshold",0.0,500.0);
 
-  ddr_server_->registerEnumVariable<std::string>("select_gait","TROT",
-                                                 boost::bind(&wolf_controller::ControllerCore::selectGait,controller_,_1),
-                                                 "select gait", {{"TROT","TROT"},{"CRAWL","CRAWL"}});
-
-  ddr_server_->registerEnumVariable<std::string>("select_control_mode","WPG",
-                                                 boost::bind(&wolf_controller::ControllerCore::selectControlMode,controller_,_1),
-                                                 "select mode", {{"Walking pattern generator","WPG"},
-                                                                 {"External references",      "EXT"}
-                                                 });
-
-  ddr_server_->registerVariable<double>("set_mu",controller_->getIDProblem()->getFrictionConesMu(),boost::bind(&wolf_controller::ControllerCore::setFrictionConesMu,controller_,_1),"set the friction cone value mu",0.0,1.0,controller_->getIDProblem()->CLASS_NAME);
-  ddr_server_->registerVariable<double>("set_cutoff_freq_qdot",default_cutoff_freq_qdot,boost::bind(&wolf_controller::ControllerCore::setCutoffFreqQdot,controller_,_1),"set cutoff frequency for the joint velocities",0,1000.0);
-  ddr_server_->registerVariable<double>("set_cutoff_freq_gyroscope",default_cutoff_freq_gyroscope,boost::bind(&wolf_controller::ControllerCore::setCutoffFreqGyroscope,controller_,_1),"set cutoff frequency for the imu gyroscope",0,1000.0);
-  ddr_server_->registerVariable<double>("set_cutoff_freq_accelerometer",default_cutoff_freq_accelerometer,boost::bind(&wolf_controller::ControllerCore::setCutoffFreqAccelerometer,controller_,_1),"set cutoff frequency for the imu accelerometer",0,1000.0);
-  ddr_server_->publishServicesTopics();
-#endif
-
+  if (!controller_node->has_parameter("service_completion_timeout"))
+    controller_node->declare_parameter<double>("service_completion_timeout", 60.0);
+  service_completion_timeout_ = controller_node->get_parameter("service_completion_timeout").as_double();
+  if (!std::isfinite(service_completion_timeout_) || service_completion_timeout_ <= 0.0)
+    throw std::invalid_argument("service_completion_timeout must be finite and positive");
+  services_callback_group_ = controller_node->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
   std::string service_ns = "wolf_controller";
 
   // ROS services
   switch_control_mode_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/switch_control_mode",
-        std::bind(&ControllerRosWrapper::switchControlModeCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::switchControlModeCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   set_control_mode_ = controller_node->create_service<wolf_msgs::srv::String>(
         service_ns+"/set_control_mode",
-        std::bind(&ControllerRosWrapper::setControlModeCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::setControlModeCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   switch_gait_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/switch_gait",
-        std::bind(&ControllerRosWrapper::switchGaitCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::switchGaitCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   switch_posture_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/switch_posture",
-        std::bind(&ControllerRosWrapper::switchPostureCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::switchPostureCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   stand_up_srv_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/stand_up",
-        std::bind(&ControllerRosWrapper::standUpCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::standUpCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   stand_down_srv_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/stand_down",
-        std::bind(&ControllerRosWrapper::standDownCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::standDownCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   emergency_stop_srv_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/emergency_stop",
-        std::bind(&ControllerRosWrapper::emergencyStopCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::emergencyStopCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   reset_base_srv_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/reset_base",
-        std::bind(&ControllerRosWrapper::resetBaseCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::resetBaseCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   decrease_step_height_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/decrease_step_height",
-        std::bind(&ControllerRosWrapper::decreaseStepHeightCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::decreaseStepHeightCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   increase_step_height_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/increase_step_height",
-        std::bind(&ControllerRosWrapper::increaseStepHeightCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::increaseStepHeightCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   set_step_height_ = controller_node->create_service<wolf_msgs::srv::Float32>(
         service_ns+"/set_step_height",
-        std::bind(&ControllerRosWrapper::setStepHeightCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::setStepHeightCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   activate_push_recovery_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/activate_push_recovery",
-        std::bind(&ControllerRosWrapper::activatePushRecoveryCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::activatePushRecoveryCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   activate_step_reflex_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/activate_step_reflex",
-        std::bind(&ControllerRosWrapper::activateStepReflexCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::activateStepReflexCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   increase_swing_frequency_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/increase_swing_frequency",
-        std::bind(&ControllerRosWrapper::increaseSwingFrequencyCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::increaseSwingFrequencyCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   decrease_swing_frequency_ = controller_node->create_service<std_srvs::srv::Trigger>(
         service_ns+"/decrease_swing_frequency",
-        std::bind(&ControllerRosWrapper::decreaseSwingFrequencyCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::decreaseSwingFrequencyCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   set_swing_frequency_ = controller_node->create_service<wolf_msgs::srv::Float32>(
         service_ns+"/set_swing_frequency",
-        std::bind(&ControllerRosWrapper::setSwingFrequencyCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::setSwingFrequencyCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
   set_duty_factor_ = controller_node->create_service<wolf_msgs::srv::Float32>(
         service_ns+"/set_duty_factor",
-        std::bind(&ControllerRosWrapper::setDutyFactorCB, this, std::placeholders::_1, std::placeholders::_2)
+        guardedCallback(&ControllerRosWrapper::setDutyFactorCB),
+        rmw_qos_profile_services_default, services_callback_group_
         );
 
 }
 
-// Increase Swing Frequency
-bool ControllerRosWrapper::increaseSwingFrequencyCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                    std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+ControllerRosWrapper::~ControllerRosWrapper()
 {
-  res->success = true;
-  controller_->getGaitGenerator()->increaseSwingFrequency();
-  return res->success;
+  active_.store(false, std::memory_order_release);
+  reference_generation_.fetch_add(1, std::memory_order_acq_rel);
+  completion_changed_.notify_all();
+  callback_gate_->close();
 }
 
-// Decrease Swing Frequency
-bool ControllerRosWrapper::decreaseSwingFrequencyCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                    std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+// Setters enqueue bounded requests; posture/reset services additionally wait for
+// their observed completion with a deadline. Callbacks never mutate the core.
+bool ControllerRosWrapper::enqueue(CommandType type, double value)
 {
-  res->success = true;
-  controller_->getGaitGenerator()->decreaseSwingFrequency();
-  return res->success;
+  const auto generation = reference_generation_.load(std::memory_order_acquire);
+  return active_.load(std::memory_order_acquire) && commands_.push({type, value, 0, 0, generation});
 }
 
-// Set Swing Frequency
-bool ControllerRosWrapper::setSwingFrequencyCB(const std::shared_ptr<wolf_msgs::srv::Float32::Request> req,
-                                               std::shared_ptr<wolf_msgs::srv::Float32::Response> res)
+bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::SharedPtr response)
 {
-  if (req->data >= 0) {
-    controller_->setSwingFrequency(req->data);
-    res->success = true;
-  } else {
-    res->success = false;
+  // Conflicting posture transitions must not race each other. Other callback
+  // group members, including emergency stop, remain runnable while this waits.
+  std::unique_lock<std::mutex> operation_lock(operation_mutex_, std::try_to_lock);
+  if (!operation_lock.owns_lock() || !active_.load(std::memory_order_acquire)) {
+    response->success = false;
+    response->message = "Controller inactive or another transition is in progress";
+    return false;
   }
-  return res->success;
-}
-
-// Set Duty Factor
-bool ControllerRosWrapper::setDutyFactorCB(const std::shared_ptr<wolf_msgs::srv::Float32::Request> req,
-                                           std::shared_ptr<wolf_msgs::srv::Float32::Response> res)
-{
-  if (req->data >= 0) {
-    controller_->setDutyFactor(req->data);
-    res->success = true;
-  } else {
-    res->success = false;
+  const auto generation = reference_generation_.load(std::memory_order_acquire);
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(service_completion_timeout_));
+  const auto id = ++operation_sequence_;
+  const auto deadline_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count();
+  if (!commands_.push({type, 0.0, id, deadline_ns, generation})) {
+    response->success = false;
+    response->message = "Controller command queue full";
+    return false;
   }
+  const auto reached_target = [this, type, id] {
+    if (completed_operation_.load(std::memory_order_acquire) < id) return false;
+    const auto state = observed_state_.load(std::memory_order_acquire);
+    if (type == CommandType::StandUp) return state == wolf_controller::StateMachine::ACTIVE;
+    if (type == CommandType::StandDown) return state == wolf_controller::StateMachine::IDLE;
+    return observed_mode_.load() != wolf_controller::ControllerCore::RESET &&
+      requested_mode_.load() != wolf_controller::ControllerCore::RESET;
+  };
+  const auto interrupted = [this, generation] {
+    return !active_.load(std::memory_order_acquire) ||
+      reference_generation_.load(std::memory_order_acquire) != generation ||
+      observed_state_.load(std::memory_order_acquire) == wolf_controller::StateMachine::ANOMALY;
+  };
+  // The control thread only writes atomics and notifies; it must not acquire an
+  // executor mutex. Short bounded waits also cover notifications that occur
+  // between the predicate check and wait, without delaying completion for 60 s.
+  std::unique_lock<std::mutex> completion_lock(completion_mutex_);
+  while (!interrupted() && !reached_target() && std::chrono::steady_clock::now() < deadline)
+    completion_changed_.wait_until(completion_lock,
+      std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+  const bool signaled = interrupted() || reached_target();
+  response->success = !interrupted() && reached_target();
+  if (!signaled) emergency_stop_requested_.store(true, std::memory_order_release);
+  response->message = response->success ? "Transition completed" :
+    (signaled ? "Transition interrupted by lifecycle change or controller fault" : "Transition timed out; stop requested");
+  return response->success;
+}
+
+bool ControllerRosWrapper::mpcReady() const
+{
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+  const auto last = last_cycle_ns_.load(std::memory_order_acquire);
+  return active_.load(std::memory_order_acquire) && mpc_ready_.load(std::memory_order_acquire) &&
+    last > 0 && now >= last && (now - last) * 1e-9 <= contact_reference_timeout_;
+}
+
+bool ControllerRosWrapper::increaseSwingFrequencyCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::IncreaseSwing);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
   return res->success;
 }
 
-// Activate Push Recovery
-bool ControllerRosWrapper::activatePushRecoveryCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                  std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+bool ControllerRosWrapper::decreaseSwingFrequencyCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
 {
+  res->success = enqueue(CommandType::DecreaseSwing);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::activatePushRecoveryCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::PushRecovery);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::activateStepReflexCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::StepReflex);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::increaseStepHeightCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::IncreaseHeight);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::decreaseStepHeightCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::DecreaseHeight);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::switchGaitCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::SwitchGait);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::switchPostureCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  res->success = enqueue(CommandType::SwitchPosture);
+  res->message = res->success ? "Request accepted; observe controller_state for completion" : "Controller inactive or command queue full";
+  return res->success;
+}
+
+bool ControllerRosWrapper::resetBaseCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  return completeOperation(CommandType::ResetBase, res);
+}
+
+bool ControllerRosWrapper::standUpCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  return completeOperation(CommandType::StandUp, res);
+}
+
+bool ControllerRosWrapper::standDownCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  return completeOperation(CommandType::StandDown, res);
+}
+
+bool ControllerRosWrapper::setSwingFrequencyCB(const Float32Request::SharedPtr req, Float32Response::SharedPtr res)
+{
+  res->success = std::isfinite(req->data) && req->data > 0.0 && enqueue(CommandType::SetSwing, req->data);
+  return res->success;
+}
+
+bool ControllerRosWrapper::setDutyFactorCB(const Float32Request::SharedPtr req, Float32Response::SharedPtr res)
+{
+  res->success = std::isfinite(req->data) && req->data >= 0.0 && req->data <= 1.0 && enqueue(CommandType::SetDuty, req->data);
+  return res->success;
+}
+
+bool ControllerRosWrapper::setStepHeightCB(const Float32Request::SharedPtr req, Float32Response::SharedPtr res)
+{
+  res->success = std::isfinite(req->data) && req->data >= 0.0 && enqueue(CommandType::SetHeight, req->data);
+  return res->success;
+}
+
+bool ControllerRosWrapper::switchControlModeCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  const bool to_mpc = requested_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::WPG;
+  res->success = (!to_mpc || mpcReady()) && enqueue(to_mpc ? CommandType::Mpc : CommandType::Wpg);
+  res->message = res->success ? "Mode request accepted" : "Controller inactive or MPC references not ready";
+  return res->success;
+}
+
+bool ControllerRosWrapper::setControlModeCB(const StringRequest::SharedPtr req, StringResponse::SharedPtr res)
+{
+  res->success = false;
+  if (req->data == "WPG") res->success = enqueue(CommandType::Wpg);
+  if (req->data == "RESET") res->success = enqueue(CommandType::ResetBase);
+  if (req->data == "MPC" || req->data == "EXT")
+    res->success = mpcReady() && enqueue(CommandType::Mpc);
+  return res->success;
+}
+
+bool ControllerRosWrapper::emergencyStopCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
+{
+  // Emergency stop bypasses a full command queue, and is consumed before all
+  // other commands on the next controller cycle.
+  emergency_stop_requested_.store(true, std::memory_order_release);
   res->success = true;
-  controller_->getFootholdsPlanner()->togglePushRecovery();
-  return res->success;
+  res->message = "Emergency stop accepted";
+  return true;
 }
 
-// Activate Step Reflex
-bool ControllerRosWrapper::activateStepReflexCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+void ControllerRosWrapper::setActive(bool active)
 {
-  res->success = true;
-  controller_->getGaitGenerator()->toggleStepReflex();
-  return res->success;
+  active_.store(false, std::memory_order_release);
+  completion_changed_.notify_all();
+  reference_generation_.fetch_add(1, std::memory_order_acq_rel);
+  contact_reference_.writeFromNonRT(ContactReference{});
+  contact_reference_adopted_.store(false);
+  mpc_ready_.store(false);
+  last_cycle_ns_.store(0);
+  commands_.clear();
+  controller_->getIDProblem()->invalidateExternalReferences();
+  controller_->selectControlMode("WPG");
+  requested_mode_.store(wolf_controller::ControllerCore::WPG);
+  publishSelectedTwist({});
+  active_.store(active, std::memory_order_release);
 }
 
-// Set Step Height
-bool ControllerRosWrapper::setStepHeightCB(const std::shared_ptr<wolf_msgs::srv::Float32::Request> req,
-                                           std::shared_ptr<wolf_msgs::srv::Float32::Response> res)
+void ControllerRosWrapper::applyEmergencyStop()
 {
-  if (req->data >= 0) {
-    controller_->getFootholdsPlanner()->setStepHeight(req->data);
-    res->success = true;
-  } else {
-    res->success = false;
-  }
-  return res->success;
-}
-
-// Increase Step Height
-bool ControllerRosWrapper::increaseStepHeightCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
-  controller_->getFootholdsPlanner()->increaseStepHeight();
-  return res->success;
-}
-
-// Decrease Step Height
-bool ControllerRosWrapper::decreaseStepHeightCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                                std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
-  controller_->getFootholdsPlanner()->decreaseStepHeight();
-  return res->success;
-}
-
-// Switch Control Mode
-bool ControllerRosWrapper::switchControlModeCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                               std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  auto mode_request = std::make_shared<wolf_msgs::srv::String::Request>();
-  mode_request->data = controller_->getRequestedControlMode() == wolf_controller::ControllerCore::WPG ? "EXT" : "WPG";
-  auto mode_response = std::make_shared<wolf_msgs::srv::String::Response>();
-  setControlModeCB(mode_request, mode_response);
-  res->success = mode_response->success;
-  return res->success;
-}
-
-// Set Control Mode
-bool ControllerRosWrapper::setControlModeCB(const std::shared_ptr<wolf_msgs::srv::String::Request> req,
-                      std::shared_ptr<wolf_msgs::srv::String::Response> res)
-{
-  if (req->data == "MPC" || req->data == "EXT") {
-    const auto* reference = contact_reference_.readFromNonRT();
-    const double age = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - reference->received).count();
-    const bool guarded = req->data == "MPC" || reference->valid;
-    const bool contacts_fresh = !wolf_controller::mpc_contract::contactReferenceExpired(
-        true, reference->valid, age, contact_reference_timeout_);
-    const bool ready = wolf_controller::mpc_contract::allowMpcStart(
-        controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE,
-        reference->valid, contact_reference_adopted_.load(), contacts_fresh,
-        mpc_observation_pub_ && controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_));
-    if (guarded && !ready) {
-      res->success = false;
-      return false;
-    }
-  }
-  res->success = controller_->selectControlMode(req->data == "MPC" ? "EXT" : req->data);
-  return res->success;
-}
-
-// Switch Gait
-bool ControllerRosWrapper::switchGaitCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                        std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
-  controller_->switchGait();
-  return res->success;
-}
-
-// Switch Posture
-bool ControllerRosWrapper::switchPostureCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                           std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
-  controller_->switchPosture();
-  return res->success;
-}
-
-// Emergency Stop
-bool ControllerRosWrapper::emergencyStopCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                           std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
   controller_->emergencyStop();
-  return res->success;
+  controller_->selectControlMode("WPG");
+  controller_->getIDProblem()->invalidateExternalReferences();
+  reference_generation_.fetch_add(1, std::memory_order_acq_rel);
+  contact_reference_adopted_.store(false);
+  mpc_ready_.store(false);
+  // An operation waiting for completion must observe interruption even when
+  // the core transitions through ANOMALY back to IDLE within this same tick.
+  completion_changed_.notify_all();
 }
 
-// Reset Base
-bool ControllerRosWrapper::resetBaseCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                       std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+void ControllerRosWrapper::applyCommands()
 {
-  res->success = true;
-  controller_->resetBase();
-  unsigned int current_mode = controller_->getControlMode();
-  unsigned int current_state = controller_->getStateMachine()->getCurrentState();
-
-  while (current_mode == wolf_controller::ControllerCore::RESET) {
-    if (current_state == wolf_controller::StateMachine::ANOMALY) {
-      res->success = false;
-      break;
+  const bool emergency = emergency_stop_requested_.exchange(false, std::memory_order_acq_rel);
+  if (emergency) applyEmergencyStop();
+  Command command;
+  for (std::size_t count = 0; count < 32 && commands_.tryPop(command); ++count) {
+    if (emergency) continue;
+    if (command.generation != reference_generation_.load(std::memory_order_acquire)) continue;
+    if (command.deadline_ns > 0) {
+      const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+      if (now >= command.deadline_ns) continue;
+      applied_operation_ = command.operation;
     }
-    current_mode = controller_->getControlMode();
-    current_state = controller_->getStateMachine()->getCurrentState();
-    std::this_thread::sleep_for(std::chrono::milliseconds(THREADS_SLEEP_TIME_ms));
+    switch (command.type) {
+      case CommandType::IncreaseSwing: controller_->getGaitGenerator()->increaseSwingFrequency(); break;
+      case CommandType::DecreaseSwing: controller_->getGaitGenerator()->decreaseSwingFrequency(); break;
+      case CommandType::SetSwing: controller_->setSwingFrequency(command.value); break;
+      case CommandType::SetDuty: controller_->setDutyFactor(command.value); break;
+      case CommandType::PushRecovery: controller_->getFootholdsPlanner()->togglePushRecovery(); break;
+      case CommandType::StepReflex: controller_->getGaitGenerator()->toggleStepReflex(); break;
+      case CommandType::SetHeight: controller_->getFootholdsPlanner()->setStepHeight(command.value); break;
+      case CommandType::IncreaseHeight: controller_->getFootholdsPlanner()->increaseStepHeight(); break;
+      case CommandType::DecreaseHeight: controller_->getFootholdsPlanner()->decreaseStepHeight(); break;
+      case CommandType::Wpg: controller_->selectControlMode("WPG"); break;
+      case CommandType::Mpc:
+        if (mpcReady() && controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_))
+          controller_->selectControlMode("EXT");
+        break;
+      case CommandType::ResetBase: controller_->resetBase(); break;
+      case CommandType::SwitchGait: controller_->switchGait(); break;
+      case CommandType::SwitchPosture: controller_->switchPosture(); break;
+      case CommandType::StandUp: controller_->selectPosture("UP"); break;
+      case CommandType::StandDown: controller_->selectPosture("DOWN"); break;
+    }
   }
-  return res->success;
+  requested_mode_.store(controller_->getRequestedControlMode(), std::memory_order_release);
 }
 
-// Stand Up
-bool ControllerRosWrapper::standUpCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                     std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+void ControllerRosWrapper::publishSelectedTwist(const std::array<double, 6>& command)
 {
-  res->success = true;
-  controller_->selectPosture("UP");
-  unsigned int current_state = controller_->getStateMachine()->getCurrentState();
-
-  while (current_state != wolf_controller::StateMachine::ACTIVE) {
-    if (current_state == wolf_controller::StateMachine::ANOMALY) {
-      res->success = false;
-      break;
-    }
-    current_state = controller_->getStateMachine()->getCurrentState();
-    std::this_thread::sleep_for(std::chrono::milliseconds(THREADS_SLEEP_TIME_ms));
+  if (!selected_twist_pub_ || !selected_twist_pub_->trylock()) return;
+  auto& msg = selected_twist_pub_->msg_;
+  msg = geometry_msgs::msg::Twist{};
+  if (active_.load(std::memory_order_acquire) &&
+      controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE &&
+      std::all_of(command.begin(), command.end(), [](double v) { return std::isfinite(v); })) {
+    msg.linear.x = command[0]; msg.linear.y = command[1]; msg.linear.z = command[2];
+    msg.angular.x = command[3]; msg.angular.y = command[4]; msg.angular.z = command[5];
   }
-  return res->success;
-}
-
-// Stand Down
-bool ControllerRosWrapper::standDownCB(const std::shared_ptr<std_srvs::srv::Trigger::Request> req,
-                                       std::shared_ptr<std_srvs::srv::Trigger::Response> res)
-{
-  res->success = true;
-  controller_->selectPosture("DOWN");
-  unsigned int current_state = controller_->getStateMachine()->getCurrentState();
-
-  while (current_state != wolf_controller::StateMachine::IDLE) {
-    if (current_state == wolf_controller::StateMachine::ANOMALY) {
-      res->success = false;
-      break;
-    }
-    current_state = controller_->getStateMachine()->getCurrentState();
-    std::this_thread::sleep_for(std::chrono::milliseconds(THREADS_SLEEP_TIME_ms));
-  }
-  return res->success;
+  selected_twist_pub_->unlockAndPublish();
 }
 
 void ControllerRosWrapper::updateExternalReferences()
 {
+  if (!active_.load(std::memory_order_acquire)) return;
+  applyCommands();
+  last_cycle_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
+  mpc_ready_.store(false, std::memory_order_release);
   const bool active = controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE;
   const bool external = active && controller_->getControlMode() == wolf_controller::ControllerCore::EXT;
   const bool pending_external = active && controller_->getRequestedControlMode() == wolf_controller::ControllerCore::EXT;
@@ -853,8 +943,11 @@ void ControllerRosWrapper::updateExternalReferences()
   if (contact_watchdog_stopped_)
     return;
   const auto* reference = contact_reference_.readFromRT();
-  if (!reference->valid)
-    return;  // Preserve legacy EXT clients that do not provide a contact schedule.
+  if (!reference->valid || reference->generation != reference_generation_.load()) {
+    if (external) applyEmergencyStop();
+    else if (pending_external) controller_->selectControlMode("WPG");
+    return;
+  }
   const double age = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - reference->received).count();
   using wolf_controller::mpc_contract::WatchdogAction;
@@ -869,7 +962,7 @@ void ControllerRosWrapper::updateExternalReferences()
       contact_watchdog_stopped_ = true;
       // Existing emergency stop enters ANOMALY immediately. Merely requesting
       // WPG can wait forever for all feet to contact after a planner failure.
-      controller_->emergencyStop();
+      applyEmergencyStop();
     }
     // A pending EXT request can wait for foot contact. Cancel it before the
     // core update if the prepared reference set expires while still in WPG.
@@ -882,6 +975,10 @@ void ControllerRosWrapper::updateExternalReferences()
     // The service must observe actual controller-thread adoption, not only a
     // valid pending non-RT buffer that the RT try-lock has not consumed yet.
     contact_reference_adopted_ = true;
+    mpc_ready_.store(wolf_controller::mpc_contract::allowMpcStart(
+      active, true, true, contacts_fresh,
+      mpc_observation_pub_ && controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_)),
+      std::memory_order_release);
   } else if (!external) {
     contact_reference_adopted_ = false;
     controller_->getIDProblem()->clearPlannedContactStates();
@@ -890,6 +987,11 @@ void ControllerRosWrapper::updateExternalReferences()
 
 void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
+  observed_state_.store(controller_->getStateMachine()->getCurrentState(), std::memory_order_release);
+  observed_mode_.store(controller_->getControlMode(), std::memory_order_release);
+  requested_mode_.store(controller_->getRequestedControlMode(), std::memory_order_release);
+  completed_operation_.store(applied_operation_, std::memory_order_release);
+  completion_changed_.notify_all();
 
   if(controller_->getIDProblem())
     controller_->getIDProblem()->publish();

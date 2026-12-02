@@ -31,6 +31,13 @@ public:
 
     void cmdCallback(const std::shared_ptr<geometry_msgs::msg::Twist> msg)
     {
+        if (!msg || !std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) ||
+            !std::isfinite(msg->linear.z) || !std::isfinite(msg->angular.x) ||
+            !std::isfinite(msg->angular.y) || !std::isfinite(msg->angular.z)) {
+            reset();
+            activate();
+            return;
+        }
         base_velocity_x_scale_     = static_cast<double>(msg->linear.x);
         base_velocity_y_scale_     = static_cast<double>(msg->linear.y);
         base_velocity_z_scale_     = static_cast<double>(msg->linear.z);
@@ -50,13 +57,8 @@ public:
         else
             start_swing_ = false;
 
-        if( std::abs(base_velocity_x_scale_)    > 0.0 ||
-            std::abs(base_velocity_y_scale_)    > 0.0 ||
-            std::abs(base_velocity_z_scale_)    > 0.0 ||
-            std::abs(base_velocity_roll_scale_) > 0.0 ||
-            std::abs(base_velocity_pitch_scale_)> 0.0 ||
-            std::abs(base_velocity_yaw_scale_)  > 0.0 )
-            activate();
+        // A zero command is an active stop lease and preempts lower priorities.
+        activate();
     }
 };
 

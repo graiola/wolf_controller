@@ -29,6 +29,8 @@ launch group has exited.
 | --- | --- |
 | `planner_type` | `default` or `adaptive`; default is `default` |
 | `planner_autostart` | `autostart`; default is `false` |
+| `planner_config_package` | Package owning the planner model/configuration |
+| `planner_config_directory` | Configuration directory relative to that package |
 | `planner_params_file` | Additional ROS 2 parameter YAML, applied last |
 | `planner_urdf_file` | Override the generated model URDF |
 | `planner_task_file` | Override `task.info` |
@@ -67,7 +69,7 @@ configuration overrides or runtime changes.
 | `state.value[12:24]` | Twelve leg joint positions in `mpc_joint_names` order |
 | `input.value[0:12]` | Four world contact forces (xyz), in `mpc_contact_names` order |
 | `input.value[12:24]` | Twelve joint velocities in the same joint order |
-| `mode` | OCS2 contact bits: LF=8, RF=4, LH=2, RH=1 |
+| `mode` | Planner contact bits: LF=8, RF=4, LH=2, RH=1 |
 | `time` | Accumulated controller update periods in seconds, including dropped publications |
 
 Slice endpoints in this table are exclusive. This corrects the previous
@@ -138,10 +140,18 @@ robot. A mere WPG request is insufficient because normal mode changes wait for
 all feet to be in contact. If a requested EXT transition is still pending in WPG
 when its prepared references expire, it is canceled before the core update.
 
-Legacy `data: EXT` clients that have never provided the new contact stream
-retain their previous entry behavior. Once a contact stream has been adopted,
-EXT and the mode-toggle service use the same readiness checks. Starting the
-controller alone never selects MPC or EXT automatically.
+Both `data: MPC` and `data: EXT` require these guards. The mode-toggle service
+uses the same readiness checks. A successful response acknowledges a queued
+request; observe `controller_state.current_mode: EXT` for adoption. Readiness is
+checked again on the control thread, so a request can be canceled if references
+expire between admission and application. Starting the controller alone never
+selects MPC or EXT automatically.
+
+Deactivation and reactivation invalidate every reference generation, including
+callbacks already in flight. All streams must be refreshed before the next MPC
+entry. The selected body Twist is forwarded from the controller's normal/priority
+arbitration to `wolf_planner/twist`; zero is forwarded on expiry or non-ACTIVE
+state. See [runtime ownership and service semantics](runtime_lifecycle.md).
 
 ## Validation
 
@@ -166,18 +176,8 @@ colcon test-result --verbose
 python3 -m pytest -q src/planner/wolf_controller/test/test_ros2_bringup.py
 ```
 
-Bringup migration validation on 2026-11-24:
-
-| Check | Result |
-| --- | --- |
-| Native ament configure and registered `ros2_bringup_test` CTest entry | **PASS: 1/1 CTest entry** |
-| Native Humble launch expansion (`launch`/`launch_xml` 1.0.16, `launch_ros` 0.19.14) | **PASS: 10 tests** |
-| Empty, single-component and nested namespaces; shared simulation/wall-clock choice, including the deferred controller spawner | **PASS** |
-| Default/adaptive selection, manual/autostart entry setting, bundled Go1 files, explicit file/YAML overrides | **PASS** |
-| Controller-only path without resolving the optional planner; installed ROS 2 Wolf executable names | **PASS** |
-| Simulator or hardware process launch, DDS transport, dynamic controller activation and keyboard GUI interaction in this bringup test | **NOT_RUN** |
-
-Simulator checks for standing, both diagonal phases, controller pause/restart,
-invalid observations, planner loss and the actual emergency transition remain
-separate acceptance work. The launch regression and standalone contract tests
-do not establish robot readiness or ROS 2 Jazzy compatibility.
+The native installed-plugin test and optional robot-model lifecycle suite are
+documented in [runtime lifecycle validation](runtime_lifecycle.md). Those tests
+exercise genuine ROS 2 publishers, services and loaned interfaces. Physics
+simulation, closed-loop walking and physical robot acceptance remain separate
+from the launch graph and model-interface checks.

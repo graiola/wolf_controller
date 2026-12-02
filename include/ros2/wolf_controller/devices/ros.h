@@ -6,10 +6,15 @@
 #ifndef DEVICES_ROS_H
 #define DEVICES_ROS_H
 
+#include <cassert>
 #include <rclcpp/rclcpp.hpp>
 #include <wolf_controller/devices/interface.h>
 #include <wolf_controller_core/common.h>
 #include <wolf_controller_core/controller_core.h>
+#include <realtime_tools/realtime_buffer.h>
+#include <chrono>
+#include <cstdint>
+#include <atomic>
 
 template <typename msg_t>
 class DeviceHandlerRosInterface : public DeviceHandlerInterface
@@ -22,17 +27,46 @@ public:
   {
     assert(controller_ptr);
 
-    // Use a lambda to bind cmdCallback to 'this'
+    // The executor owns only the inbox. A taken callback may outlive this
+    // handler during cleanup without touching its model or freed storage.
     cmd_sub_ = node->create_subscription<msg_t>(
           topic, 1,
-          [this](const typename std::shared_ptr<msg_t> msg) {
-      this->cmdCallback(msg);
+          [inbox = inbox_](const typename std::shared_ptr<msg_t> msg) {
+      PendingMessage pending;
+      pending.message = msg;
+      pending.received = std::chrono::steady_clock::now();
+      pending.generation = inbox->received_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+      inbox->pending_message.writeFromNonRT(pending);
     });
   }
 
   virtual ~DeviceHandlerRosInterface() {}
 
   virtual void cmdCallback(const std::shared_ptr<msg_t> msg) = 0;
+
+  void pollInput() override
+  {
+    const auto* pending = inbox_->pending_message.readFromRT();
+    if (!pending->message) return;
+    const double age = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - pending->received).count();
+    if (age >= timeout()) {
+      deactivate();
+      reset();
+      return;
+    }
+    if (pending->generation == adopted_generation_) return;
+    adopted_generation_ = pending->generation;
+    // Callbacks only transfer immutable messages. Model mutations and input
+    // decoding run on the controller thread, avoiding callback/update races.
+    cmdCallback(pending->message);
+  }
+
+  void resetInput() override
+  {
+    reset();
+    adopted_generation_ = inbox_->pending_message.readFromRT()->generation;
+  }
 
 protected:
 
@@ -88,6 +122,19 @@ protected:
   wolf_controller::ControllerCore* controller_ptr_;
   /** @brief ROS2 subscription for the device */
   std::shared_ptr<rclcpp::Subscription<msg_t>> cmd_sub_;
+
+private:
+  struct PendingMessage {
+    std::shared_ptr<msg_t> message;
+    std::chrono::steady_clock::time_point received{};
+    std::uint64_t generation{0};
+  };
+  struct Inbox {
+    realtime_tools::RealtimeBuffer<PendingMessage> pending_message;
+    std::atomic<std::uint64_t> received_generation{0};
+  };
+  std::shared_ptr<Inbox> inbox_{std::make_shared<Inbox>()};
+  std::uint64_t adopted_generation_{0};
 
 };
 

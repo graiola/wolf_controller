@@ -31,60 +31,61 @@
 #else
   #include <tf2_eigen/tf2_eigen.h>
 #endif
-
-// RT GUI
-#ifdef RT_GUI
-#include <rt_gui_ros/rt_gui_client.h>
-using namespace rt_gui;
-#endif
-
-// RT LOGGER
-#ifdef RT_LOGGER
-#include <rt_logger/rt_logger.h>
-using namespace rt_logger;
-#endif
-
 using namespace wolf_controller_utils;
 
 namespace wolf_controller {
 
-WolfController::WolfController()
-  :ControllerInterface()
-  ,stopping_(false)
-  ,publish_odom_tf_(true)
-  ,publish_odom_msg_(true)
-  ,odom_pub_rate_(250)
-{
-
-}
+WolfController::WolfController() = default;
 
 WolfController::~WolfController()
 {
-  stopping_ = true;
+  clearRuntime();
+}
+
+void WolfController::stopPublisher()
+{
+  stopping_.store(true, std::memory_order_release);
+  publisher_wakeup_.notify_all();
+  if (odom_publisher_thread_.joinable()) odom_publisher_thread_.join();
+}
+
+void WolfController::zeroEffortCommands()
+{
+  for (auto& command : command_interfaces_)
+    if (command.get_interface_name() == hardware_interface::HW_IF_EFFORT)
+      command.set_value(0.0);
+}
+
+void WolfController::clearRuntime()
+{
+  active_ = false;
+  stopPublisher();
+  zeroEffortCommands();
+  tf_broadcaster_.reset();
+  odom_pub_.reset();
+  joint_handles_.clear();
+  imu_handle_.reset();
+  if (ros_wrapper_) ros_wrapper_->setActive(false);
+  devices_.clear();
+  ros_wrapper_.reset();
   scoped_param_node_.reset();
-  odom_publisher_thread_->join();
+  controller_.reset();
+  joint_names_.clear();
+  configured_ = false;
+  have_previous_time_ = false;
+  odometry_snapshot_ = OdometrySnapshot{};
 }
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_init()
 {
-  // initialize lifecycle node
-  //rclcpp::NodeOptions node_options;
-  //node_options.start_parameter_services(true);
-  //node_options.allow_undeclared_parameters(true);
-  //node_options.automatically_declare_parameters_from_overrides(true);
-  //std::string robot_namespace = "";
-  //std::string controller_name = "wolf_controller";
-  //auto ret = ControllerInterfaceBase::init(controller_name,robot_namespace,node_options);
-  //auto ret = ControllerInterface::init(controller_name);
-  //if (ret != controller_interface::return_type::OK)
-  //{
-  //  return CallbackReturn::FAILURE;
-  //}
-
   try
   {
     // with the lifecycle node being initialized, we can declare parameters
     auto_declare<double>("period",            0.001);
+    auto_declare<double>("max_update_period", 0.1);
+    auto_declare<double>("odom_publish_rate", 250.0);
+    auto_declare<std::string>("robot_description", "");
+    auto_declare<std::string>("robot_description_semantic", "");
     auto_declare<std::string>("robot_name",      "");
     auto_declare<std::string>("tf_prefix",       "");
     auto_declare<std::string>("imu_sensor_name", "");
@@ -108,13 +109,13 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     auto_declare<double>("min_base_roll", -2.0 * M_PI);
     auto_declare<double>("min_base_pitch", -2.0 * M_PI);
     auto_declare<double>("default_base_linear_velocity", 0.5);
-    auto_declare<double>("default_base_linear_velocity_x", 0.5);
-    auto_declare<double>("default_base_linear_velocity_y", 0.5);
-    auto_declare<double>("default_base_linear_velocity_z", 0.5);
+    auto_declare<double>("default_base_linear_velocity_x", NAN);
+    auto_declare<double>("default_base_linear_velocity_y", NAN);
+    auto_declare<double>("default_base_linear_velocity_z", NAN);
     auto_declare<double>("default_base_angular_velocity", 0.5);
-    auto_declare<double>("default_base_angular_velocity_roll", 0.5);
-    auto_declare<double>("default_base_angular_velocity_pitch", 0.5);
-    auto_declare<double>("default_base_angular_velocity_yaw", 0.5);
+    auto_declare<double>("default_base_angular_velocity_roll", NAN);
+    auto_declare<double>("default_base_angular_velocity_pitch", NAN);
+    auto_declare<double>("default_base_angular_velocity_yaw", NAN);
     auto_declare<double>("default_friction_cones_mu", 0.7);
     auto_declare<double>("default_cutoff_freq_gyroscope", 300.0);
     auto_declare<double>("default_cutoff_freq_accelerometer", 300.0);
@@ -125,7 +126,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     auto_declare<bool>("activate_angular_momentum", true);
     auto_declare<bool>("activate_joint_position_limits", false);
     auto_declare<double>("regularization", 1e-3);
-    auto_declare<std::string>("qp_solver", "eiQuadProg");
+    auto_declare<std::string>("qp_solver", "qpOASES");
     auto_declare<double>("min_forces_weight", 0.0);
     auto_declare<double>("min_qddot_weight", 0.0);
     auto_declare<std::string>("estimation_position_type", "kalman_filter");
@@ -203,8 +204,10 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
 
 controller_interface::InterfaceConfiguration WolfController::command_interface_configuration() const
 {
+  if (!configured_)
+    return {controller_interface::interface_configuration_type::NONE, {}};
   std::vector<std::string> conf_names;
-  for (const auto & joint_name : controller_->getJointNames())
+  for (const auto & joint_name : joint_names_)
   {
     conf_names.push_back(joint_name + "/" + hardware_interface::HW_IF_EFFORT);
   }
@@ -214,20 +217,12 @@ controller_interface::InterfaceConfiguration WolfController::command_interface_c
 controller_interface::InterfaceConfiguration WolfController::state_interface_configuration() const
 {
   std::vector<std::string> conf_names;
-  std::string imu_name = imu_name_;
-
-  // ros2_control may ask for interfaces before on_configure() populates imu_name_.
-  if (imu_name.empty())
-  {
-    imu_name = get_node()->get_parameter("imu_sensor_name").as_string();
-  }
-  if (imu_name.empty())
-  {
-    imu_name = "imu";
-  }
+  if (!configured_)
+    return {controller_interface::interface_configuration_type::NONE, {}};
+  const std::string& imu_name = imu_name_;
 
   // Add POSITION, VELOCITY, and EFFORT interfaces for the joints
-  for (const auto & joint_name : controller_->getJointNames())
+  for (const auto & joint_name : joint_names_)
   {
     conf_names.push_back(joint_name + "/" + hardware_interface::HW_IF_POSITION);
     conf_names.push_back(joint_name + "/" + hardware_interface::HW_IF_VELOCITY);
@@ -249,102 +244,140 @@ controller_interface::InterfaceConfiguration WolfController::state_interface_con
   return {controller_interface::interface_configuration_type::INDIVIDUAL, conf_names};
 }
 
-rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_configure(const rclcpp_lifecycle::State &previous_state)
+rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_configure(const rclcpp_lifecycle::State&)
 {
-  scoped_param_node_ = std::make_unique<ScopedLocalControllerParamNode>(get_node());
+  clearRuntime();
+  try {
+    // Acquire the process lease before changing the shared parameter context.
+    controller_ = std::make_shared<ControllerCore>();
+    scoped_param_node_ = std::make_unique<ScopedLocalControllerParamNode>(get_node());
 
-  prev_time_ = get_node()->get_clock()->now();
 
-  std::string urdf, srdf;
-  std::string input_device = "keyboard";
-  bool use_contact_sensors = false;
+    std::string urdf, srdf;
+    std::string input_device = "keyboard";
 
-  // configure
-  period_             = get_node()->get_parameter("period").as_double();
-  std::string ns = get_node()->get_namespace();
-  if (ns == "/")
-    ns.clear();
-  if (get_node()->has_parameter("robot_name"))
-    get_node()->get_parameter("robot_name", robot_name_);
-  if (robot_name_.empty())
-    robot_name_         = get_string_parameter_from_remote_node(ns + "/robot_description/robot_name");
-  if (robot_name_.empty())
-  {
-    std::string clean_ns = ns;
-    while (!clean_ns.empty() && clean_ns.front() == '/')
-      clean_ns.erase(0, 1);
-    robot_name_ = clean_ns;
+    // configure
+    period_ = get_node()->get_parameter("period").as_double();
+    max_update_period_ = get_node()->get_parameter("max_update_period").as_double();
+    odom_pub_rate_ = get_node()->get_parameter("odom_publish_rate").as_double();
+    if (!std::isfinite(period_) || period_ <= 0.0 ||
+        !std::isfinite(max_update_period_) || max_update_period_ < period_ ||
+        !std::isfinite(odom_pub_rate_) || odom_pub_rate_ <= 0.0)
+      throw std::invalid_argument("Controller period, maximum update period and odometry rate must be finite and positive");
+    std::string ns = get_node()->get_namespace();
+    if (ns == "/")
+      ns.clear();
+    if (get_node()->has_parameter("robot_name"))
+      get_node()->get_parameter("robot_name", robot_name_);
+    if (robot_name_.empty())
+      robot_name_         = get_string_parameter_from_remote_node(ns + "/robot_description/robot_name");
+    if (robot_name_.empty())
+    {
+      std::string clean_ns = ns;
+      while (!clean_ns.empty() && clean_ns.front() == '/')
+        clean_ns.erase(0, 1);
+      robot_name_ = clean_ns;
+    }
+    tf_prefix_          = get_node()->get_parameter("tf_prefix").as_string();
+    urdf = get_node()->get_parameter("robot_description").as_string();
+    srdf = get_node()->get_parameter("robot_description_semantic").as_string();
+    if (urdf.empty()) urdf = get_string_parameter_from_remote_node(ns + "/robot_description/description");
+    if (srdf.empty()) srdf = get_string_parameter_from_remote_node(ns + "/robot_description_semantic/description");
+    if (urdf.empty() || srdf.empty())
+      throw std::invalid_argument("A complete robot URDF and SRDF are required");
+    imu_name_           = get_node()->get_parameter("imu_sensor_name").as_string();
+    input_device        = get_node()->get_parameter("input_device").as_string();
+    if (get_node()->get_parameter("use_contact_sensors").as_bool())
+      throw std::invalid_argument("External contact sensor interfaces are not implemented; use the model estimator");
+    use_effort_command_for_estimation_ =
+      get_node()->get_parameter("use_effort_command_for_estimation").as_bool();
+    publish_odom_tf_    = get_node()->get_parameter("publish_odom_tf").as_bool();
+    publish_odom_msg_   = get_node()->get_parameter("publish_odom_msg").as_bool();
+    odom_topic_         = get_node()->get_parameter("odom_topic").as_string();
+
+    if (tf_prefix_.empty())
+    {
+      tf_prefix_ = robot_name_;
+      RCLCPP_WARN(
+        get_node()->get_logger(),
+        "Parameter 'tf_prefix' was empty, falling back to robot_name '%s'.",
+        tf_prefix_.c_str());
+    }
+
+    if (imu_name_.empty())
+    {
+      imu_name_ = "imu";
+      RCLCPP_WARN(
+        get_node()->get_logger(),
+        "Parameter 'imu_sensor_name' was empty, falling back to '%s'.",
+        imu_name_.c_str());
+    }
+
+    if (odom_topic_.empty() || odom_topic_ == "wolf_controller/odometry/robot")
+    {
+      odom_topic_ = "odometry/robot";
+      RCLCPP_WARN(
+        get_node()->get_logger(),
+        "Parameter 'odom_topic' was unset/defaulted, falling back to '%s'.",
+        odom_topic_.c_str());
+    }
+
+    fixTFprefix(tf_prefix_);
+
+    // Initialize the exclusively owned controller core.
+    if (!controller_->init(period_, urdf, srdf, robot_name_))
+      throw std::runtime_error("Controller core initialization failed");
+    joint_names_ = controller_->getJointNames();
+    if (joint_names_.empty()) throw std::runtime_error("The model has no actuated joints");
+    // Allocate solvers, task nodes and parameter interfaces during configuration,
+    // never from the periodic control loop.
+    controller_->getIDProblem()->init(robot_name_, period_);
+    base_link_frame_ = controller_->getRobotModel()->getBaseLinkName();
+    if (base_link_frame_.empty() || base_link_frame_ == WORLD_FRAME_NAME)
+      throw std::runtime_error("A distinct model base link is required");
+    if (input_device != "ps3" && input_device != "xbox" && input_device != "spacemouse" &&
+        input_device != "keyboard" && input_device != "none" && !input_device.empty())
+      throw std::invalid_argument("Unknown input_device: " + input_device);
+
+    if(input_device == "ps3")
+      devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<Ps3JoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Ps3 joy
+    else if(input_device == "xbox")
+      devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<XboxJoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Xbox joy
+    else if(input_device == "spacemouse")
+      devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<SpaceJoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Space joy
+    else if(input_device == "keyboard")
+      devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<KeyboardHandler>(get_node(),controller_.get(),"wolf_controller/keyboard")); // Keyboard
+    devices_.addDevice(DevicesHandler::priority_t::HIGH,std::make_shared<TwistHandler>(get_node(),controller_.get(),"wolf_controller/priority_twist")); // Twist
+    devices_.addDevice(DevicesHandler::priority_t::LOW,std::make_shared<TwistHandler>(get_node(),controller_.get(),"wolf_controller/twist")); // Twist
+
+    ros_wrapper_ = std::make_shared<ControllerRosWrapper>(get_node(),controller_.get());
+
+    tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(get_node());
+    if (publish_odom_msg_)
+      odom_pub_ = get_node()->create_publisher<nav_msgs::msg::Odometry>(odom_topic_, 100);
+
+    ros_wrapper_->setActive(false);
+    configured_ = true;
+    return CallbackReturn::SUCCESS;
+  } catch (const std::exception& error) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Controller configuration failed: %s", error.what());
+    clearRuntime();
+    return CallbackReturn::FAILURE;
   }
-  tf_prefix_          = get_node()->get_parameter("tf_prefix").as_string();
-  urdf                = get_string_parameter_from_remote_node(ns + "/robot_description/description");
-  srdf                = get_string_parameter_from_remote_node(ns + "/robot_description_semantic/description");
-  imu_name_           = get_node()->get_parameter("imu_sensor_name").as_string();
-  input_device        = get_node()->get_parameter("input_device").as_string();
-  use_contact_sensors = get_node()->get_parameter("use_contact_sensors").as_bool();
-  use_effort_command_for_estimation_ =
-    get_node()->get_parameter("use_effort_command_for_estimation").as_bool();
-  publish_odom_tf_    = get_node()->get_parameter("publish_odom_tf").as_bool();
-  publish_odom_msg_   = get_node()->get_parameter("publish_odom_msg").as_bool();
-  odom_topic_         = get_node()->get_parameter("odom_topic").as_string();
-
-  if (tf_prefix_.empty())
-  {
-    tf_prefix_ = robot_name_;
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Parameter 'tf_prefix' was empty, falling back to robot_name '%s'.",
-      tf_prefix_.c_str());
-  }
-
-  if (imu_name_.empty())
-  {
-    imu_name_ = "imu";
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Parameter 'imu_sensor_name' was empty, falling back to '%s'.",
-      imu_name_.c_str());
-  }
-
-  if (odom_topic_.empty() || odom_topic_ == "wolf_controller/odometry/robot")
-  {
-    odom_topic_ = "odometry/robot";
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Parameter 'odom_topic' was unset/defaulted, falling back to '%s'.",
-      odom_topic_.c_str());
-  }
-  
-  fixTFprefix(tf_prefix_);
-
-  // Create the controller core
-  controller_ = std::make_shared<ControllerCore>();
-  controller_->init(period_,urdf,srdf,robot_name_);
-
-  if(input_device == "ps3")
-    devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<Ps3JoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Ps3 joy
-  else if(input_device == "xbox")
-    devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<XboxJoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Xbox joy
-  else if(input_device == "spacemouse")
-    devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<SpaceJoyHandler>(get_node(),controller_.get(),"wolf_controller/joy")); // Space joy
-  else if(input_device == "keyboard")
-    devices_.addDevice(DevicesHandler::priority_t::MEDIUM,std::make_shared<KeyboardHandler>(get_node(),controller_.get(),"wolf_controller/keyboard")); // Keyboard
-  devices_.addDevice(DevicesHandler::priority_t::HIGH,std::make_shared<TwistHandler>(get_node(),controller_.get(),"wolf_controller/priority_twist")); // Twist
-  devices_.addDevice(DevicesHandler::priority_t::LOW,std::make_shared<TwistHandler>(get_node(),controller_.get(),"wolf_controller/twist")); // Twist
-
-  ros_wrapper_ = std::make_shared<ControllerRosWrapper>(get_node(),controller_.get());
-
-  // Spawn the odom publisher thread
-  odom_publisher_thread_= std::make_shared<std::thread>(&WolfController::odomPublisher,this);
-
-  return CallbackReturn::SUCCESS;
 }
 
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_activate(const rclcpp_lifecycle::State &previous_state)
 {
-  // Reserve space for joint handles
-  joint_handles_.reserve(controller_->getJointNames().size());
+  if (!configured_ || !controller_ || !ros_wrapper_) return CallbackReturn::ERROR;
+  stopPublisher();
+  active_ = false;
+  zeroEffortCommands();
+  joint_handles_.clear();
+  imu_handle_.reset();
+  std::vector<JointHandle> handles;
+  handles.reserve(joint_names_.size());
 
-  for (const auto &joint_name : controller_->getJointNames())
+  for (const auto &joint_name : joint_names_)
   {
     RCLCPP_INFO(get_node()->get_logger(), "Activating joint %s", joint_name.c_str());
 
@@ -405,7 +438,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     }
 
     // Add joint handle
-    joint_handles_.emplace_back(
+    handles.emplace_back(
         JointHandle{
             std::ref(*position_handle),
             std::ref(*velocity_handle),
@@ -453,10 +486,72 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
       std::ref(*angular_velocity_x), std::ref(*angular_velocity_y), std::ref(*angular_velocity_z),
       std::ref(*linear_acceleration_x), std::ref(*linear_acceleration_y), std::ref(*linear_acceleration_z), imu_name);
 
-  return rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn::SUCCESS;
+  joint_handles_ = std::move(handles);
+  devices_.reset();
+  ros_wrapper_->setActive(true);
+  controller_->selectPosture("DOWN");
+  controller_->getStateMachine()->setCurrentState(StateMachine::IDLE);
+  have_previous_time_ = false;
+  odometry_snapshot_ = OdometrySnapshot{};
+  publisher_failed_.store(false, std::memory_order_release);
+  stopping_.store(false, std::memory_order_release);
+  // controller_interface registers our lifecycle callback instead of the
+  // LifecycleNode default. Explicitly activate its managed publishers.
+  get_node()->on_activate(previous_state);
+  try {
+    odom_publisher_thread_ = std::thread([this] {
+      try {
+        odomPublisher();
+      } catch (const std::exception& error) {
+        RCLCPP_ERROR(get_node()->get_logger(), "Odometry publisher failed: %s", error.what());
+        publisher_failed_.store(true, std::memory_order_release);
+      }
+    });
+  } catch (const std::exception& error) {
+    RCLCPP_ERROR(get_node()->get_logger(), "Could not start odometry publisher: %s", error.what());
+    on_deactivate(previous_state);
+    return CallbackReturn::ERROR;
+  }
+  active_ = true;
+  return CallbackReturn::SUCCESS;
 }
 
-void WolfController::readJoints()
+rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_deactivate(const rclcpp_lifecycle::State& previous_state)
+{
+  active_ = false;
+  stopPublisher();
+  zeroEffortCommands();
+  devices_.reset();
+  if (ros_wrapper_) ros_wrapper_->setActive(false);
+  get_node()->on_deactivate(previous_state);
+  if (controller_) {
+    controller_->selectPosture("DOWN");
+    controller_->getStateMachine()->setCurrentState(StateMachine::IDLE);
+  }
+  joint_handles_.clear();
+  imu_handle_.reset();
+  have_previous_time_ = false;
+  return CallbackReturn::SUCCESS;
+}
+
+rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_cleanup(const rclcpp_lifecycle::State& state)
+{
+  on_deactivate(state);
+  clearRuntime();
+  return CallbackReturn::SUCCESS;
+}
+
+rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_error(const rclcpp_lifecycle::State& state)
+{
+  return on_cleanup(state);
+}
+
+rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_shutdown(const rclcpp_lifecycle::State& state)
+{
+  return on_cleanup(state);
+}
+
+bool WolfController::readJoints()
 {
   for (unsigned int i = 0; i < joint_handles_.size(); i++)
   {
@@ -482,16 +577,16 @@ void WolfController::readJoints()
 
     double pos = joint_handles_[i].position_state_.get().get_value();
     double vel = joint_handles_[i].velocity_state_.get().get_value();
-    if (std::isfinite(pos))
-      controller_->setJointPosition(i+FLOATING_BASE_DOFS, pos);
-    if (std::isfinite(vel))
-      controller_->setJointVelocity(i+FLOATING_BASE_DOFS, vel);
+    if (!std::isfinite(pos) || !std::isfinite(vel)) return false;
+    controller_->setJointPosition(i+FLOATING_BASE_DOFS, pos);
+    controller_->setJointVelocity(i+FLOATING_BASE_DOFS, vel);
     controller_->setJointAcceleration(i+FLOATING_BASE_DOFS, 0.0); // FIXME
     controller_->setJointEffort(i+FLOATING_BASE_DOFS, effort_for_estimation);
   }
+  return true;
 }
 
-void WolfController::readImu()
+bool WolfController::readImu()
 {
   double qw = imu_handle_->orientation_w_.get().get_value();
   double qx = imu_handle_->orientation_x_.get().get_value();
@@ -507,8 +602,8 @@ void WolfController::readImu()
     {
       tmp_quat_.normalize();
       controller_->setImuOrientation(tmp_quat_);
-    }
-  }
+    } else return false;
+  } else return false;
 
   double gx = imu_handle_->angular_velocity_x_.get().get_value();
   double gy = imu_handle_->angular_velocity_y_.get().get_value();
@@ -519,7 +614,7 @@ void WolfController::readImu()
     tmp_gyro_.y() = gy;
     tmp_gyro_.z() = gz;
     controller_->setImuGyroscope(tmp_gyro_);
-  }
+  } else return false;
 
   double ax = imu_handle_->linear_acceleration_x_.get().get_value();
   double ay = imu_handle_->linear_acceleration_y_.get().get_value();
@@ -530,65 +625,65 @@ void WolfController::readImu()
     tmp_acc_.y() = ay;
     tmp_acc_.z() = az;
     controller_->setImuAccelerometer(tmp_acc_);
-  }
+  } else return false;
+  return true;
 }
 
-controller_interface::return_type WolfController::update(const rclcpp::Time & time, const rclcpp::Duration & period)
+controller_interface::return_type WolfController::update(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
-
-  // NOTE: This has to be done here because the controller's lifecycle node state has to be ACTIVE in order
-  // to retrieve the ROS params in the task wrappers
-  if (!scoped_param_node_)
-  {
-    scoped_param_node_ = std::make_unique<ScopedLocalControllerParamNode>(get_node());
+  if (!active_ || !configured_ || !controller_ || !ros_wrapper_ || !imu_handle_ ||
+      joint_handles_.size() != joint_names_.size()) {
+    zeroEffortCommands();
+    return controller_interface::return_type::ERROR;
   }
-  controller_->getIDProblem()->init(robot_name_,period_);
+  const double dt = period.seconds();
+  if (publisher_failed_.load(std::memory_order_acquire) ||
+      !std::isfinite(dt) || dt <= 0.0 || dt > max_update_period_ ||
+      (have_previous_time_ && time.nanoseconds() < prev_time_.nanoseconds()) ||
+      !readJoints() || !readImu()) {
+    zeroEffortCommands();
+    controller_->emergencyStop();
+    controller_->getIDProblem()->invalidateExternalReferences();
+    ros_wrapper_->publishSelectedTwist({});
+    return controller_interface::return_type::ERROR;
+  }
 
-  /*auto logger = get_node()->get_logger();
-  if (get_current_state().id() == State::PRIMARY_STATE_INACTIVE)
-  {
-    if (!is_halted)
-    {
-      halt();
-      is_halted = true;
-    }
-    return controller_interface::return_type::OK;
-  }*/
-
-  // Update input devices
-  devices_.writeToOutput(period_);
-
-  // Read the ground truth from the hardware interface if available
-  //if(!ground_truth_.getName().empty())
-  //  readGroundTruth();
-  //
-  //// Read the contact sensors from the hardware interface if selected
-  //if(use_contact_sensors_)
-  //  readContactSensors();
-
-  // Read joint values from the hardware interface
-  readJoints();
-
-  // Read IMU values from the hardware interface
-  readImu();
-
-  // Update controller core
+  devices_.writeToOutput(dt);
   ros_wrapper_->updateExternalReferences();
-  controller_->update(period_);
+  controller_->update(dt);
+  const auto& efforts = controller_->getDesiredJointEfforts();
+  if (!efforts.allFinite()) {
+    zeroEffortCommands();
+    controller_->emergencyStop();
+    ros_wrapper_->publishSelectedTwist({});
+    return controller_interface::return_type::ERROR;
+  }
+  for (std::size_t i = 0; i < joint_handles_.size(); ++i)
+    joint_handles_[i].effort_command_.get().set_value(efforts(i + FLOATING_BASE_DOFS));
 
-  // Write to the hardware interface
-  for (unsigned int i = 0; i < joint_handles_.size(); i++)
-    joint_handles_[i].effort_command_.get().set_value(controller_->getDesiredJointEfforts()(i+FLOATING_BASE_DOFS));
-
-  // Publish
-  ros_wrapper_->publish(time,period);
-#ifdef RT_LOGGER
-  RtLogger::getLogger().publish(time);
-#endif
-
+  ros_wrapper_->publishSelectedTwist(devices_.selectedCommand());
+  ros_wrapper_->publish(time, period);
+  captureOdometry(time);
   prev_time_ = time;
-
+  have_previous_time_ = true;
   return controller_interface::return_type::OK;
+}
+
+void WolfController::captureOdometry(const rclcpp::Time& time)
+{
+  std::unique_lock<std::mutex> lock(odometry_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+  const auto* estimator = controller_->getStateEstimator();
+  const auto* model = controller_->getRobotModel();
+  odometry_snapshot_.world_T_base.translation() = estimator->getGroundTruthBasePosition();
+  odometry_snapshot_.world_T_base.linear() = estimator->getGroundTruthBaseOrientation().toRotationMatrix();
+  odometry_snapshot_.odom_T_base = estimator->getFloatingBasePose();
+  odometry_snapshot_.base_rotation_hf = model->getBaseRotationInHf();
+  odometry_snapshot_.twist = estimator->getFloatingBaseTwist();
+  odometry_snapshot_.height = estimator->getBaseHeightInBasefoot();
+  odometry_snapshot_.yaw = model->getBaseYawInWorld();
+  odometry_snapshot_.stamp = time.nanoseconds();
+  ++odometry_snapshot_.sequence;
 }
 
 void WolfController::odomPublisher()
@@ -612,39 +707,19 @@ void WolfController::odomPublisher()
   double estimated_z;
   Eigen::Matrix3d tmp_R;
 
-  auto br = std::make_shared<tf2_ros::TransformBroadcaster>(get_node());
+  const auto br = tf_broadcaster_;
   nav_msgs::msg::Odometry odom_msg;
   geometry_msgs::msg::TransformStamped basefoot_T_world_msg;
   geometry_msgs::msg::TransformStamped basefoot_T_base_msg;
   geometry_msgs::msg::TransformStamped odom_T_basefoot_msg;
   geometry_msgs::msg::TransformStamped base_T_stabilized_msg;
-  rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
   const std::array<double, 6> default_pose_covariance = {1e-3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-2};
   const std::array<double, 6> default_twist_covariance = {1e-3, 1e-3, 1e-3, 1e-3, 1e-3, 1e-2};
 
-  if (publish_odom_msg_)
-  {
-    odom_pub = get_node()->create_publisher<nav_msgs::msg::Odometry>(odom_topic_, 100);
-    RCLCPP_INFO(get_node()->get_logger(), "Publishing odom message on '%s'", odom_pub->get_topic_name());
-  }
-  else
-  {
-    RCLCPP_INFO(get_node()->get_logger(), "Odometry message publication disabled");
-  }
+  const auto publishing_period = std::chrono::duration<double>(1.0 / odom_pub_rate_);
+  std::uint64_t last_sequence = 0;
 
-  rclcpp::Rate publishing_rate(odom_pub_rate_);
-
-  auto state_estimator = controller_->getStateEstimator();
-  auto robot_model = controller_->getRobotModel();
-  std::string base_link_frame = robot_model->getBaseLinkName();
-  if (base_link_frame.empty() || base_link_frame == WORLD_FRAME_NAME)
-  {
-    RCLCPP_WARN(
-      get_node()->get_logger(),
-      "Unexpected base link frame '%s', forcing fallback to 'base_link'",
-      base_link_frame.c_str());
-    base_link_frame = "base_link";
-  }
+  const auto& base_link_frame = base_link_frame_;
   RCLCPP_INFO(
     get_node()->get_logger(),
     "TF frames: odom='%s%s' base_footprint='%s%s' base='%s%s' world='%s%s' base_stabilized='%s%s'",
@@ -654,49 +729,35 @@ void WolfController::odomPublisher()
     tf_prefix_.c_str(), WORLD_FRAME_NAME,
     tf_prefix_.c_str(), BASE_STABILIZED_FRAME);
 
-  // Keep last valid transforms to avoid TF chain breaks when estimator outputs non-finite data.
-  Eigen::Affine3d last_world_T_base = Eigen::Affine3d::Identity();
-  Eigen::Affine3d last_basefoot_T_base = Eigen::Affine3d::Identity();
-  Eigen::Affine3d last_odom_T_base = Eigen::Affine3d::Identity();
-
-  while (!stopping_) //  && get_current_state().label() == "active"
+  while (!stopping_.load(std::memory_order_acquire))
   {
-    rclcpp::Time t = get_node()->get_clock()->now();
-    if (t.nanoseconds() == 0)
     {
-      RCLCPP_WARN_THROTTLE(
-        get_node()->get_logger(),
-        *get_node()->get_clock(),
-        2000,
-        "ROS time is zero. Waiting for /clock before publishing odom TF");
-      publishing_rate.sleep();
-      continue;
+      std::unique_lock<std::mutex> wait_lock(publisher_wait_mutex_);
+      if (publisher_wakeup_.wait_for(wait_lock, publishing_period,
+          [this] { return stopping_.load(std::memory_order_acquire); })) break;
     }
+    OdometrySnapshot snapshot;
+    {
+      std::lock_guard<std::mutex> lock(odometry_mutex_);
+      snapshot = odometry_snapshot_;
+    }
+    if (snapshot.sequence == last_sequence || snapshot.stamp <= 0) continue;
+    last_sequence = snapshot.sequence;
+    const rclcpp::Time t(snapshot.stamp, get_node()->get_clock()->get_clock_type());
+    if (!snapshot.world_T_base.matrix().allFinite() || !snapshot.odom_T_base.matrix().allFinite() ||
+        !snapshot.base_rotation_hf.allFinite() || !snapshot.twist.allFinite() ||
+        !std::isfinite(snapshot.height) || !std::isfinite(snapshot.yaw)) continue;
 
     // Get base wrt the ground truth
-    world_T_base.translation() = state_estimator->getGroundTruthBasePosition();
-    world_T_base.linear() = state_estimator->getGroundTruthBaseOrientation().toRotationMatrix();
-    if (!world_T_base.matrix().allFinite())
-    {
-      RCLCPP_WARN_THROTTLE(
-        get_node()->get_logger(),
-        *get_node()->get_clock(),
-        2000,
-        "Skipping non-finite world_T_base estimate; reusing last valid transform");
-      world_T_base = last_world_T_base;
-    }
-    else
-    {
-      last_world_T_base = world_T_base;
-    }
+    world_T_base = snapshot.world_T_base;
 
     // Get the estimated z of the base
-    estimated_z = state_estimator->getBaseHeightInBasefoot();
+    estimated_z = snapshot.height;
 
     // Create the tf transform between base_footprint -> world
     tmp_v = world_T_base.translation();
     tmp_v(2) = tmp_v(2) - estimated_z;
-    rpyToRotTranspose(0.0, 0.0, robot_model->getBaseYawInWorld(), tmp_R);
+    rpyToRotTranspose(0.0, 0.0, snapshot.yaw, tmp_R);
     tmp_v = -tmp_R * tmp_v;
     basefoot_T_world.translation() = tmp_v;
     basefoot_T_world.linear() = tmp_R;
@@ -710,23 +771,10 @@ void WolfController::odomPublisher()
     br->sendTransform(basefoot_T_world_msg);
 
     // Create the tf transform between base_footprint -> base
-    basefoot_T_base.linear() = robot_model->getBaseRotationInHf();
+    basefoot_T_base.linear() = snapshot.base_rotation_hf;
     basefoot_T_base.translation().x() = 0.0;
     basefoot_T_base.translation().y() = 0.0;
     basefoot_T_base.translation().z() = estimated_z;
-    if (!basefoot_T_base.matrix().allFinite())
-    {
-      RCLCPP_WARN_THROTTLE(
-        get_node()->get_logger(),
-        *get_node()->get_clock(),
-        2000,
-        "Skipping non-finite basefoot_T_base estimate; reusing last valid transform");
-      basefoot_T_base = last_basefoot_T_base;
-    }
-    else
-    {
-      last_basefoot_T_base = basefoot_T_base;
-    }
 
     // Set coordinates
     basefoot_T_base_msg = tf2::eigenToTransform(basefoot_T_base);
@@ -737,7 +785,7 @@ void WolfController::odomPublisher()
     br->sendTransform(basefoot_T_base_msg);
 
     // Create the tf transform between base -> base_stabilized
-    base_T_stabilized.linear() = robot_model->getBaseRotationInHf().transpose();
+    base_T_stabilized.linear() = snapshot.base_rotation_hf.transpose();
     base_T_stabilized.translation().x() = 0.0;
     base_T_stabilized.translation().y() = 0.0;
     base_T_stabilized.translation().z() = 0.0;
@@ -752,20 +800,7 @@ void WolfController::odomPublisher()
 
     if (publish_odom_msg_ || publish_odom_tf_)
     {
-      odom_T_base = state_estimator->getFloatingBasePose();
-      if (!odom_T_base.matrix().allFinite())
-      {
-        RCLCPP_WARN_THROTTLE(
-          get_node()->get_logger(),
-          *get_node()->get_clock(),
-          2000,
-          "Skipping non-finite odom_T_base estimate; reusing last valid transform");
-        odom_T_base = last_odom_T_base;
-      }
-      else
-      {
-        last_odom_T_base = odom_T_base;
-      }
+      odom_T_base = snapshot.odom_T_base;
       odom_T_basefoot = odom_T_base * basefoot_T_base.inverse();
 
       // Set coordinates
@@ -786,7 +821,7 @@ void WolfController::odomPublisher()
       odom_msg.pose.pose.position.y = odom_T_basefoot_msg.transform.translation.y;
       odom_msg.pose.pose.position.z = odom_T_basefoot_msg.transform.translation.z;
       odom_msg.pose.pose.orientation = odom_T_basefoot_msg.transform.rotation;
-      odom_msg.twist.twist = tf2::toMsg(state_estimator->getFloatingBaseTwist());
+      odom_msg.twist.twist = tf2::toMsg(snapshot.twist);
       odom_msg.pose.covariance.fill(0.0);
       odom_msg.twist.covariance.fill(0.0);
       for (size_t i = 0; i < default_pose_covariance.size(); ++i)
@@ -795,15 +830,10 @@ void WolfController::odomPublisher()
         odom_msg.twist.covariance[i * 7] = default_twist_covariance[i];
       }
 
-      // FIXME This is causing issues:
-      // wolf_estimation::eigenToCovariance(odom_estimator.getPoseCovariance(), odom_msg.pose.covariance);
-      // wolf_estimation::eigenToCovariance(odom_estimator.getTwistCovariance(), odom_msg.twist.covariance);
-
       if (publish_odom_msg_)
-        odom_pub->publish(odom_msg);
+        odom_pub_->publish(odom_msg);
     }
 
-    publishing_rate.sleep();
   }
   RCLCPP_INFO(get_node()->get_logger(), "Stop odomPublisher thread");
 }

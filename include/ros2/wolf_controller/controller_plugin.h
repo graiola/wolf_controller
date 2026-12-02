@@ -33,6 +33,8 @@
 #include <chrono>
 #include <memory>
 #include <vector>
+#include <mutex>
+#include <condition_variable>
 
 namespace wolf_controller
 {
@@ -65,9 +67,9 @@ public:
   /** @brief Destructor function */
   ~WolfController() override;
 
-  controller_interface::InterfaceConfiguration command_interface_configuration() const;
+  controller_interface::InterfaceConfiguration command_interface_configuration() const override;
 
-  controller_interface::InterfaceConfiguration state_interface_configuration() const;
+  controller_interface::InterfaceConfiguration state_interface_configuration() const override;
 
   controller_interface::return_type update(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
@@ -76,6 +78,10 @@ public:
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
 
   CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & previous_state) override;
+  CallbackReturn on_error(const rclcpp_lifecycle::State & previous_state) override;
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State & previous_state) override;
 
 private:
 
@@ -153,81 +159,60 @@ private:
 
   std::unique_ptr<IMUHandle> imu_handle_;
 
-  /** @brief Robot name */
   std::string robot_name_;
-  /** @brief Joint states for reading positions, velocities and efforts and writing effort commands */
-  //std::vector<hardware_interface::LoanedCommandInterface> joint_commands_;
-  //std::vector<hardware_interface::LoanedStateInterface> joint_states_;
-  /** @brief TF prefix */
   std::string tf_prefix_;
-  /** @brief Control period */
-  double period_;
-  /** @brief Prev time */
-  rclcpp::Time prev_time_;
-  /** @brief IMU sensor name */
   std::string imu_name_;
-  /** @brief IMU sensors */
-  //hardware_interface::LoanedStateInterface imu_sensor_;
-  /** @brief Ground Truth */
-  //hardware_interface::LoanedStateInterface ground_truth_;
-  /** @brief Contact sensors */
-  //std::map<std::string, hardware_interface::LoanedStateInterface> contact_sensors_;
-  /** @brief Ground Truth Orientation */
-  //Eigen::Quaterniond ground_truth_orientation_;
-  /** @brief Thread for the odometry publisher */
-  std::shared_ptr<std::thread> odom_publisher_thread_;
-  /** @brief ROS2 node handle */
-  //rclcpp::Node::SharedPtr nh_;
-  /** @brief Devices Handler */
-  DevicesHandler devices_;
-  /** @brief Manage the ros interfacing */
-  ControllerRosWrapper::Ptr ros_wrapper_;
-  /** @brief True if the controller uses the external contact sensors */
-  bool use_contact_sensors_;
-  /** @brief If true, use the last effort command as effort state for estimation. */
-  bool use_effort_command_for_estimation_;
-  /** @brief True if the controller is stopping */
-  std::atomic<bool> stopping_;
-  /** @brief Publish odom tf */
-  bool publish_odom_tf_;
-  /** @brief Publish odom msg */
-  bool publish_odom_msg_;
-  /** @brief Odom topic */
   std::string odom_topic_;
-  /** @brief Odom publisher rate */
-  double odom_pub_rate_;
-  /** @brief Controller core */
+  std::string base_link_frame_;
+  std::vector<std::string> joint_names_;
+  double period_{0.001};
+  double max_update_period_{0.1};
+  rclcpp::Time prev_time_{0, 0, RCL_ROS_TIME};
+  bool have_previous_time_{false};
+  bool use_effort_command_for_estimation_{false};
+  bool publish_odom_tf_{true};
+  bool publish_odom_msg_{true};
+  double odom_pub_rate_{250.0};
+  bool configured_{false};
+  bool active_{false};
+
+  DevicesHandler devices_;
+  ControllerRosWrapper::Ptr ros_wrapper_;
   ControllerCore::Ptr controller_;
-  /** @brief TMP variables */
-  Eigen::Quaterniond tmp_quat_;
-  Eigen::Vector3d tmp_gyro_;
-  Eigen::Vector3d tmp_acc_;
   std::unique_ptr<wolf_controller_utils::ScopedLocalControllerParamNode> scoped_param_node_;
+  Eigen::Quaterniond tmp_quat_{Eigen::Quaterniond::Identity()};
+  Eigen::Vector3d tmp_gyro_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d tmp_acc_{Eigen::Vector3d::Zero()};
 
-  /**
-     * @brief thread body for the odometry publisher
-     */
+  // The publisher owns no model pointers. The update thread copies a fixed-size
+  // snapshot with try_lock; publishing never blocks the controller cycle.
+  struct OdometrySnapshot {
+    Eigen::Affine3d world_T_base{Eigen::Affine3d::Identity()};
+    Eigen::Affine3d odom_T_base{Eigen::Affine3d::Identity()};
+    Eigen::Matrix3d base_rotation_hf{Eigen::Matrix3d::Identity()};
+    Eigen::Vector6d twist{Eigen::Vector6d::Zero()};
+    double height{0.0};
+    double yaw{0.0};
+    std::int64_t stamp{0};
+    std::uint64_t sequence{0};
+  };
+  OdometrySnapshot odometry_snapshot_;
+  std::mutex odometry_mutex_;
+  std::mutex publisher_wait_mutex_;
+  std::condition_variable publisher_wakeup_;
+  std::atomic<bool> stopping_{true};
+  std::atomic<bool> publisher_failed_{false};
+  std::thread odom_publisher_thread_;
+  std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+
+  void stopPublisher();
+  void clearRuntime();
+  void zeroEffortCommands();
+  void captureOdometry(const rclcpp::Time& time);
   void odomPublisher();
-
-  /**
-     * @brief read the joints state
-     */
-  void readJoints();
-
-  /**
-     * @brief read the imu interface
-     */
-  void readImu();
-
-  /**
-     * @brief read the external estimation with the ground truth interface
-     */
-  void readGroundTruth();
-
-  /**
-     * @brief read the contact sensors with its interface
-     */
-  void readContactSensors();
+  bool readJoints();
+  bool readImu();
 
 };
 

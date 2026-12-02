@@ -75,16 +75,8 @@ protected:
         else if (step_height_.getStatus() == wolf_controller_utils::AxisToTrigger::DOWN)
             controller_ptr_->getFootholdsPlanner()->decreaseStepHeight();
 
-        if(start_swing_ ||
-           std::abs(base_velocity_x_scale_) > 0.0 ||
-           std::abs(base_velocity_y_scale_) > 0.0 ||
-           std::abs(base_velocity_z_scale_) > 0.0 ||
-           std::abs(base_velocity_roll_scale_) > 0.0 ||
-           std::abs(base_velocity_pitch_scale_) > 0.0 ||
-           std::abs(base_velocity_yaw_scale_) > 0.0 )
-        {
-            activate();
-        }
+        activate();  // Neutral joystick commands retain the manual stop lease.
+
     }
 
     FunctionTrigger switch_posture_;
@@ -106,7 +98,13 @@ public:
 
     virtual void cmdCallback(const sensor_msgs::msg::Joy::SharedPtr msg)
     {
-        if(msg.get() && !msg->axes.empty() && !msg->buttons.empty())
+        if (!msg || msg->axes.size() < 6 || msg->buttons.size() < 10 ||
+            !std::all_of(msg->axes.begin(), msg->axes.end(), [](float v) { return std::isfinite(v); })) {
+            reset();
+            activate();
+            return;
+        }
+        if (msg)
         {
             base_velocity_y_scale_     = static_cast<double>(msg->axes[0]);
             base_velocity_x_scale_     = static_cast<double>(msg->axes[1]);
@@ -151,7 +149,13 @@ public:
 
     virtual void cmdCallback(const std::shared_ptr<sensor_msgs::msg::Joy> msg)
     {
-        if(msg.get() && !msg->axes.empty() && !msg->buttons.empty())
+        if (!msg || msg->axes.size() < 8 || msg->buttons.size() < 8 ||
+            !std::all_of(msg->axes.begin(), msg->axes.end(), [](float v) { return std::isfinite(v); })) {
+            reset();
+            activate();
+            return;
+        }
+        if (msg)
         {
             base_velocity_y_scale_     = static_cast<double>(msg->axes[0]);
             base_velocity_x_scale_     = static_cast<double>(msg->axes[1]);
@@ -197,7 +201,13 @@ public:
 
     virtual void cmdCallback(const sensor_msgs::msg::Joy::SharedPtr msg)
     {
-        if(msg.get() && !msg->axes.empty() && !msg->buttons.empty())
+        if (!msg || msg->axes.size() < 6 || msg->buttons.size() < 2 ||
+            !std::all_of(msg->axes.begin(), msg->axes.end(), [](float v) { return std::isfinite(v); })) {
+            reset();
+            activate();
+            return;
+        }
+        if (msg)
         {
             base_velocity_x_scale_     = wolf_controller_utils::sgn(msg->axes[0]) * (std::abs(static_cast<double>(msg->axes[0])) > 0.5 ? 1.0 : 0.0);
             base_velocity_y_scale_     = wolf_controller_utils::sgn(msg->axes[1]) * (std::abs(static_cast<double>(msg->axes[1])) > 0.5 ? 1.0 : 0.0);

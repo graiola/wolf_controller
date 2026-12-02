@@ -21,7 +21,7 @@ constexpr std::size_t kForceCount = 3 * kContactCount;
 constexpr std::size_t kStateSize = 12 + kJointCount;
 constexpr std::size_t kInputSize = kForceCount + kJointCount;
 
-// Contact vectors use LF,LH,RF,RH. OCS2 gait bits use LF,RF,LH,RH.
+// Contact vectors use LF,LH,RF,RH. Planner gait bits use LF,RF,LH,RH.
 inline std::int8_t encodeMode(const std::array<bool, kContactCount>& contacts) {
   constexpr std::array<int, kContactCount> weights{{8, 2, 4, 1}};
   int mode = 0;
@@ -81,8 +81,9 @@ inline bool reorderContacts(const std::vector<std::string>& expected,
 
 inline bool contactReferenceExpired(bool external_mode, bool has_reference,
                                     double age_seconds, double timeout_seconds) {
-  return external_mode && has_reference &&
-         (!std::isfinite(age_seconds) || age_seconds < 0.0 || age_seconds > timeout_seconds);
+  return external_mode && (!has_reference || !std::isfinite(age_seconds) ||
+         !std::isfinite(timeout_seconds) || timeout_seconds <= 0.0 ||
+         age_seconds < 0.0 || age_seconds > timeout_seconds);
 }
 
 inline bool allowMpcStart(bool controller_active, bool has_contacts,
@@ -95,7 +96,7 @@ enum class WatchdogAction { None, CancelPending, StopActive };
 inline WatchdogAction referenceWatchdogAction(bool external, bool pending_external,
                                               bool has_contacts, bool contacts_fresh,
                                               bool references_fresh) {
-  if (!has_contacts || (contacts_fresh && references_fresh))
+  if (has_contacts && contacts_fresh && references_fresh)
     return WatchdogAction::None;
   if (external)
     return WatchdogAction::StopActive;

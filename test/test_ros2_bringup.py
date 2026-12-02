@@ -9,7 +9,7 @@ parameter sources.
 
 from pathlib import Path
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchService
 from launch.actions import ExecuteProcess, TimerAction
 from launch.launch_description_sources import AnyLaunchDescriptionSource
@@ -22,6 +22,15 @@ import yaml
 
 
 CONTROLLER = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def installed_planner():
+    """Controller builds remain independent of the optional MPC package."""
+    try:
+        return get_package_share_directory("wolf_planner")
+    except PackageNotFoundError:
+        pytest.skip("optional wolf_planner is not installed; run again in the combined workspace")
 
 
 def _parameters(command):
@@ -70,13 +79,15 @@ def expand(monkeypatch, tmp_path):
             return get_package_share_directory(package)
         if package == "wolf_description_utils":
             return str(description)
-        if package == "wolf_gazebo_resources" or package.endswith("_description"):
+        if package.endswith("_description"):
             return str(tmp_path / package)
         raise AssertionError(f"Unexpected package lookup: {package}")
 
     def xacro_output(substitution, context):
         command = perform_substitutions(context, substitution.command)
         assert command.startswith("xacro ")
+        assert "floating_base_link:=false" in command
+        assert "gazebo:=false" in command
         return '<robot name="launch_test"/>'
 
     def capture_process(action, context):
@@ -123,7 +134,7 @@ def expand(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("robot_name", ["", "spot1", "fleet/spot1"])
 @pytest.mark.parametrize("use_sim_time", ["false", "true"])
-def test_combined_bringup_namespace_and_clock(expand, robot_name, use_sim_time):
+def test_combined_bringup_namespace_and_clock(expand, installed_planner, robot_name, use_sim_time):
     nodes, _, _ = expand(
         robot_name=robot_name, launch_planner="true", use_sim_time=use_sim_time,
         planner_type="adaptive", planner_autostart="true", plot_node_gui="true",
@@ -153,13 +164,18 @@ def test_combined_bringup_namespace_and_clock(expand, robot_name, use_sim_time):
         "/wolf_controller/plot_node")
 
 
-def test_planner_defaults_and_config_overrides(expand, tmp_path):
+def test_planner_defaults_and_config_overrides(expand, installed_planner, tmp_path):
     extra_params = tmp_path / "planner.yaml"
     extra_params.write_text("/**:\n  ros__parameters:\n    startup_timeout: 42.0\n")
-    files = {
-        name: str(tmp_path / name)
-        for name in ("urdf_file", "task_file", "reference_file", "gait_file")
-    }
+    config = Path(installed_planner) / "config" / "robots" / "go1"
+    files = {}
+    for name, filename in (
+        ("urdf_file", "go1.urdf"), ("task_file", "task.info"),
+        ("reference_file", "reference.info"), ("gait_file", "gait.info"),
+    ):
+        target = tmp_path / filename
+        target.write_bytes((config / filename).read_bytes())
+        files[name] = str(target)
     nodes, _, _ = expand(
         launch_planner="true", robot_model="go1", planner_params_file=str(extra_params),
         **{"planner_" + name: value for name, value in files.items()},
@@ -177,7 +193,7 @@ def test_planner_defaults_and_config_overrides(expand, tmp_path):
     assert parameter_paths[-1] == str(extra_params)
 
 
-def test_planner_bundled_model_files(expand):
+def test_planner_bundled_model_files(expand, installed_planner):
     nodes, _, _ = expand(launch_planner="true", robot_model="go1")
     config = Path(get_package_share_directory("wolf_planner")) / "config" / "robots" / "go1"
     params = nodes["/wolf_planner"]["parameters"]

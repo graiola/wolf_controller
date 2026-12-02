@@ -32,15 +32,14 @@
 // WoLF
 #include <wolf_controller_core/controller_core.h>
 #include <wolf_controller/mpc_contract.h>
+#include <wolf_controller_utils/bounded_command_queue.h>
+#include <wolf_controller_utils/callback_gate.h>
+#include <geometry_msgs/msg/twist.hpp>
 
 #include <atomic>
 #include <chrono>
-
-// DDYNAMIC RECONFIGURE
-#ifdef DDYNAMIC_RECONFIGURE
-#include <ddynamic_reconfigure/ddynamic_reconfigure.hpp>
-#endif
-
+#include <condition_variable>
+#include <mutex>
 class ControllerRosWrapper
 {
 
@@ -51,6 +50,7 @@ public:
     using Ptr = std::shared_ptr<ControllerRosWrapper>;
 
     ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::SharedPtr controller_node, wolf_controller::ControllerCore* const controller_ptr);
+    ~ControllerRosWrapper();
 
     using TriggerRequest = std_srvs::srv::Trigger::Request;
     using TriggerResponse = std_srvs::srv::Trigger::Response;
@@ -97,6 +97,8 @@ public:
 
     // Called on the controller thread before ControllerCore::update().
     void updateExternalReferences();
+    void setActive(bool active);
+    void publishSelectedTwist(const std::array<double, 6>& command);
 
 protected:
 
@@ -119,6 +121,7 @@ protected:
       std::array<bool, wolf_controller::mpc_contract::kContactCount> states{};
       std::chrono::steady_clock::time_point received{};
       bool valid{false};
+      std::uint64_t generation{0};
     };
     realtime_tools::RealtimeBuffer<ContactReference> contact_reference_;
     rclcpp::Subscription<wolf_msgs::msg::ContactForces>::SharedPtr contact_reference_sub_;
@@ -129,6 +132,54 @@ protected:
     std::vector<std::string> mpc_contact_names_;
     std::array<std::size_t, wolf_controller::mpc_contract::kJointCount> mpc_joint_indices_{};
     double mpc_time_{0.0};
+    std::atomic<std::uint64_t> reference_generation_{1};
+    std::atomic<bool> active_{false};
+    std::atomic<bool> mpc_ready_{false};
+    std::atomic<unsigned int> requested_mode_{wolf_controller::ControllerCore::WPG};
+    std::atomic<std::int64_t> last_cycle_ns_{0};
+    std::atomic<bool> emergency_stop_requested_{false};
+    std::shared_ptr<realtime_tools::RealtimePublisher<geometry_msgs::msg::Twist>> selected_twist_pub_;
+
+    enum class CommandType {
+      IncreaseSwing, DecreaseSwing, SetSwing, SetDuty, PushRecovery, StepReflex,
+      SetHeight, IncreaseHeight, DecreaseHeight, Wpg, Mpc, ResetBase,
+      SwitchGait, SwitchPosture, StandUp, StandDown
+    };
+    struct Command {
+      CommandType type;
+      double value{0.0};
+      std::uint64_t operation{0};
+      std::int64_t deadline_ns{0};
+      std::uint64_t generation{0};
+    };
+    wolf_controller_utils::BoundedCommandQueue<Command> commands_;
+    bool enqueue(CommandType type, double value = 0.0);
+    bool mpcReady() const;
+    void applyCommands();
+    void applyEmergencyStop();
+    bool completeOperation(CommandType type, TriggerResponse::SharedPtr response);
+    void initialize(const rclcpp_lifecycle::LifecycleNode::SharedPtr& controller_node);
+    std::shared_ptr<wolf_controller_utils::CallbackGate> callback_gate_{
+      std::make_shared<wolf_controller_utils::CallbackGate>()};
+    template <typename Request, typename Response>
+    auto guardedCallback(bool (ControllerRosWrapper::*callback)(std::shared_ptr<Request>, std::shared_ptr<Response>))
+    {
+      return [this, gate = callback_gate_, callback](std::shared_ptr<Request> request, std::shared_ptr<Response> response) {
+        auto lease = gate->enter();
+        if (!lease) { response->success = false; return; }
+        (this->*callback)(std::move(request), std::move(response));
+      };
+    }
+    rclcpp::CallbackGroup::SharedPtr services_callback_group_;
+    std::mutex operation_mutex_;
+    std::mutex completion_mutex_;
+    std::condition_variable completion_changed_;
+    double service_completion_timeout_{60.0};
+    std::uint64_t operation_sequence_{0};
+    std::uint64_t applied_operation_{0};
+    std::atomic<std::uint64_t> completed_operation_{0};
+    std::atomic<unsigned int> observed_state_{wolf_controller::StateMachine::IDLE};
+    std::atomic<unsigned int> observed_mode_{wolf_controller::ControllerCore::WPG};
     /** @brief Controller pnt */
     wolf_controller::ControllerCore* controller_;
     /** @brief ROS services */
@@ -159,11 +210,6 @@ protected:
     /** @brief angles variables */
     Eigen::Vector3d base_rpy_;
     Eigen::Vector3d base_rpy_prev_;
-
-    /** @brief DDynamic reconfigure */
-    #ifdef DDYNAMIC_RECONFIGURE
-    std::shared_ptr<ddynamic_reconfigure::DDynamicReconfigure> ddr_server_;
-    #endif
 
 };
 
