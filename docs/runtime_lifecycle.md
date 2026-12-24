@@ -37,10 +37,13 @@ its behalf.
 The update uses the supplied `period`, not the configured nominal period. The
 nominal `period` defaults to 0.001 s and initializes filters/solvers. A zero
 period (two cycles on the same simulation time) still checks the sensors, then
-holds the last efforts without advancing the controller. Consecutive zero periods
-that span more than `max_update_period` at the nominal rate are a stalled clock
-and an error. A negative period, backwards controller time, an interval above `max_update_period`
-(default 0.1 s), nonfinite joint state, invalid IMU quaternion or nonfinite effort
+holds the last efforts without advancing the controller. While `IDLE` the efforts
+are zero, so zero periods and intervals above `max_update_period` only skip the
+cycle: a simulator can pause or jump its clock while it loads. In every other
+state, consecutive zero periods that span more than `max_update_period` at the
+nominal rate (a stalled clock) and an interval above `max_update_period`
+(default 0.1 s) are errors. In every state, a negative period, backwards
+controller time, nonfinite joint state, invalid IMU quaternion or nonfinite effort
 returns a control error and zeroes hardware effort. Quaternion samples are
 normalized after validation.
 

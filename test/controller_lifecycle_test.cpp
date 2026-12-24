@@ -27,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -149,31 +150,27 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     require(controller->get_node()->activate().label() == "active", "Activation failed");
     require(interfaces.zero(), "Activation retained previous effort commands");
     for (int i = 0; i < 10; ++i) require(update() == Return::OK, "Idle update failed");
-    const auto stalled_update = [&] {
-      return controller->update(rclcpp::Time(tick * 5000000, RCL_ROS_TIME), rclcpp::Duration::from_seconds(0.0));
+    const auto timed_update = [&](double period) {
+      return controller->update(rclcpp::Time(tick++ * 5000000, RCL_ROS_TIME), rclcpp::Duration::from_seconds(period));
     };
-    // A 5 ms period and the default 0.1 s max_update_period allow 20 zero periods.
     std::fill(interfaces.commands.begin(), interfaces.commands.end(), 4.0);
-    for (int i = 0; i < 10; ++i) require(stalled_update() == Return::OK, "Zero period was treated as a fault");
-    require(std::all_of(interfaces.commands.begin(), interfaces.commands.end(), [](double v) { return v == 4.0; }),
-            "Zero period did not hold the last efforts");
-    require(update() == Return::OK, "Update after zero periods failed");
-    for (int i = 0; i < 19; ++i) require(stalled_update() == Return::OK, "Elapsed time did not reset the stall count");
-    bool stalled = false;
-    for (int i = 0; i < 3 && !stalled; ++i) stalled = stalled_update() == Return::ERROR;
-    require(stalled && interfaces.zero(), "Stalled clock was not stopped with zero effort");
-    controller->get_node()->deactivate();
-    interfaces.assign(*controller, posture);
-    require(controller->get_node()->activate().label() == "active", "Rearm after stalled clock failed");
+    for (int i = 0; i < 100; ++i) require(timed_update(0.0) == Return::OK, "Idle stalled clock was a fault");
+    require(interfaces.zero(), "Idle zero period retained effort");
+    std::fill(interfaces.commands.begin(), interfaces.commands.end(), 4.0);
+    require(timed_update(0.5) == Return::OK && interfaces.zero(), "Idle clock jump was a fault or retained effort");
+    require(update() == Return::OK, "Idle update after timing gaps failed");
     require(interfaces.zero(), "Idle controller commanded nonzero effort");
 
     auto client_node = std::make_shared<rclcpp::Node>("lifecycle_client", "/lifecycle_gate");
     {
       std::atomic<int> state_messages{0}, observation_messages{0}, odom_messages{0}, stop_messages{0};
       std::atomic<bool> saw_initializing{false};
+      std::string last_state;
+      std::mutex last_state_mutex;
       auto state_sub = client_node->create_subscription<wolf_msgs::msg::ControllerState>(
         "wolf_controller/controller_state", 10, [&](wolf_msgs::msg::ControllerState::ConstSharedPtr msg) {
           ++state_messages;
+          { std::lock_guard<std::mutex> lock(last_state_mutex); last_state = msg->current_state; }
           if (msg->current_state == "INIT") saw_initializing.store(true);
         });
       auto observation_sub = client_node->create_subscription<wolf_msgs::msg::MpcObservation>(
@@ -243,6 +240,38 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
       require(timeout.wait_for(1s) == std::future_status::ready && !timeout.get()->success,
               "Stand-up without update falsely completed or waited indefinitely");
       require(update() == Return::OK && interfaces.zero(), "Expired stand-up produced effort after resuming");
+
+      // Once the robot is moving, timing gaps are limited again. A 5 ms period and
+      // the default 0.1 s max_update_period allow 20 consecutive zero periods.
+      int attempt = 0;
+      const auto start_stand_up = [&] {
+        for (int i = 0; i < 5; ++i) require(update() == Return::OK, "Controller did not settle before stand-up");
+        saw_initializing.store(false);
+        auto pending = up->async_send_request(std::make_shared<Trigger::Request>());
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (!saw_initializing.load() && std::chrono::steady_clock::now() < deadline) {
+          require(update() == Return::OK, "Update failed while starting stand-up");
+          std::this_thread::sleep_for(2ms);
+        }
+        std::lock_guard<std::mutex> lock(last_state_mutex);
+        require(saw_initializing.load(), "Stand-up did not leave IDLE, last state " + last_state + ", attempt " + std::to_string(++attempt));
+      };
+      start_stand_up();
+      const auto held = interfaces.commands;
+      for (int i = 0; i < 10; ++i) require(timed_update(0.0) == Return::OK, "Zero period was treated as a fault");
+      require(interfaces.commands == held, "Zero period did not hold the last efforts");
+      require(update() == Return::OK, "Update after zero periods failed");
+      for (int i = 0; i < 19; ++i) require(timed_update(0.0) == Return::OK, "Elapsed time did not reset the stall count");
+      bool stalled = false;
+      for (int i = 0; i < 3 && !stalled; ++i) stalled = timed_update(0.0) == Return::ERROR;
+      require(stalled && interfaces.zero(), "Stalled clock was not stopped with zero effort");
+      // controller_manager deactivates a controller that returned an error.
+      require(controller->get_node()->deactivate().label() == "inactive", "Deactivation after stalled clock failed");
+      interfaces.assign(*controller, posture);
+      require(controller->get_node()->activate().label() == "active", "Rearm after stalled clock failed");
+      attempt = 1;
+      start_stand_up();
+      require(timed_update(0.5) == Return::ERROR && interfaces.zero(), "Clock jump while moving was not stopped");
     }
     std::fill(interfaces.commands.begin(), interfaces.commands.end(), 4.0);
     const auto before = std::chrono::steady_clock::now();
