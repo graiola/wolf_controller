@@ -27,6 +27,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -164,9 +165,12 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     {
       std::atomic<int> state_messages{0}, observation_messages{0}, odom_messages{0}, stop_messages{0};
       std::atomic<bool> saw_initializing{false};
+      std::string last_state;
+      std::mutex last_state_mutex;
       auto state_sub = client_node->create_subscription<wolf_msgs::msg::ControllerState>(
         "wolf_controller/controller_state", 10, [&](wolf_msgs::msg::ControllerState::ConstSharedPtr msg) {
           ++state_messages;
+          { std::lock_guard<std::mutex> lock(last_state_mutex); last_state = msg->current_state; }
           if (msg->current_state == "INIT") saw_initializing.store(true);
         });
       auto observation_sub = client_node->create_subscription<wolf_msgs::msg::MpcObservation>(
@@ -239,6 +243,7 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
 
       // Once the robot is moving, timing gaps are limited again. A 5 ms period and
       // the default 0.1 s max_update_period allow 20 consecutive zero periods.
+      int attempt = 0;
       const auto start_stand_up = [&] {
         for (int i = 0; i < 5; ++i) require(update() == Return::OK, "Controller did not settle before stand-up");
         saw_initializing.store(false);
@@ -248,7 +253,8 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
           require(update() == Return::OK, "Update failed while starting stand-up");
           std::this_thread::sleep_for(2ms);
         }
-        require(saw_initializing.load(), "Stand-up did not leave IDLE");
+        std::lock_guard<std::mutex> lock(last_state_mutex);
+        require(saw_initializing.load(), "Stand-up did not leave IDLE, last state " + last_state + ", attempt " + std::to_string(++attempt));
       };
       start_stand_up();
       const auto held = interfaces.commands;
@@ -259,6 +265,7 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
       bool stalled = false;
       for (int i = 0; i < 3 && !stalled; ++i) stalled = timed_update(0.0) == Return::ERROR;
       require(stalled && interfaces.zero(), "Stalled clock was not stopped with zero effort");
+      attempt = 1;
       start_stand_up();
       require(timed_update(0.5) == Return::ERROR && interfaces.zero(), "Clock jump while moving was not stopped");
     }
