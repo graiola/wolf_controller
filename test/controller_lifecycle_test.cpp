@@ -265,6 +265,10 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
       bool stalled = false;
       for (int i = 0; i < 3 && !stalled; ++i) stalled = timed_update(0.0) == Return::ERROR;
       require(stalled && interfaces.zero(), "Stalled clock was not stopped with zero effort");
+      // controller_manager deactivates a controller that returned an error.
+      require(controller->get_node()->deactivate().label() == "inactive", "Deactivation after stalled clock failed");
+      interfaces.assign(*controller, posture);
+      require(controller->get_node()->activate().label() == "active", "Rearm after stalled clock failed");
       attempt = 1;
       start_stand_up();
       require(timed_update(0.5) == Return::ERROR && interfaces.zero(), "Clock jump while moving was not stopped");
