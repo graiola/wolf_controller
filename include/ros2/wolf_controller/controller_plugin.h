@@ -169,6 +169,7 @@ private:
   double max_update_period_{0.1};
   rclcpp::Time prev_time_{0, 0, RCL_ROS_TIME};
   bool have_previous_time_{false};
+  unsigned int zero_period_cycles_{0};  ///< Consecutive updates with no elapsed time.
   bool use_effort_command_for_estimation_{false};
   bool publish_odom_tf_{true};
   bool publish_odom_msg_{true};

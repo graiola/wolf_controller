@@ -492,6 +492,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
   controller_->selectPosture("DOWN");
   controller_->getStateMachine()->setCurrentState(StateMachine::IDLE);
   have_previous_time_ = false;
+  zero_period_cycles_ = 0;
   odometry_snapshot_ = OdometrySnapshot{};
   publisher_failed_.store(false, std::memory_order_release);
   stopping_.store(false, std::memory_order_release);
@@ -637,8 +638,13 @@ controller_interface::return_type WolfController::update(const rclcpp::Time& tim
     return controller_interface::return_type::ERROR;
   }
   const double dt = period.seconds();
+  // controller_manager can run two cycles on the same simulation time. No time
+  // has passed, so hold the last efforts, but only for as many cycles as span
+  // max_update_period at the nominal rate: a stalled clock is still a fault.
+  const bool zero_period = dt == 0.0;
+  const bool clock_stalled = zero_period && ++zero_period_cycles_ * period_ > max_update_period_;
   if (publisher_failed_.load(std::memory_order_acquire) ||
-      !std::isfinite(dt) || dt <= 0.0 || dt > max_update_period_ ||
+      !std::isfinite(dt) || dt < 0.0 || dt > max_update_period_ || clock_stalled ||
       (have_previous_time_ && time.nanoseconds() < prev_time_.nanoseconds()) ||
       !readJoints() || !readImu()) {
     zeroEffortCommands();
@@ -647,6 +653,9 @@ controller_interface::return_type WolfController::update(const rclcpp::Time& tim
     ros_wrapper_->publishSelectedTwist({});
     return controller_interface::return_type::ERROR;
   }
+
+  if (zero_period) return controller_interface::return_type::OK;
+  zero_period_cycles_ = 0;
 
   devices_.writeToOutput(dt);
   ros_wrapper_->updateExternalReferences();

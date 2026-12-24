@@ -35,8 +35,11 @@ publishers; the `ros2_control` lifecycle callback does not perform that step on
 its behalf.
 
 The update uses the supplied `period`, not the configured nominal period. The
-nominal `period` defaults to 0.001 s and initializes filters/solvers. A nonpositive
-period, backwards controller time, an interval above `max_update_period`
+nominal `period` defaults to 0.001 s and initializes filters/solvers. A zero
+period (two cycles on the same simulation time) still checks the sensors, then
+holds the last efforts without advancing the controller. Consecutive zero periods
+that span more than `max_update_period` at the nominal rate are a stalled clock
+and an error. A negative period, backwards controller time, an interval above `max_update_period`
 (default 0.1 s), nonfinite joint state, invalid IMU quaternion or nonfinite effort
 returns a control error and zeroes hardware effort. Quaternion samples are
 normalized after validation.
