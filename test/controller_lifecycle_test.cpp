@@ -149,6 +149,22 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     require(controller->get_node()->activate().label() == "active", "Activation failed");
     require(interfaces.zero(), "Activation retained previous effort commands");
     for (int i = 0; i < 10; ++i) require(update() == Return::OK, "Idle update failed");
+    const auto stalled_update = [&] {
+      return controller->update(rclcpp::Time(tick * 5000000, RCL_ROS_TIME), rclcpp::Duration::from_seconds(0.0));
+    };
+    // A 5 ms period and the default 0.1 s max_update_period allow 20 zero periods.
+    std::fill(interfaces.commands.begin(), interfaces.commands.end(), 4.0);
+    for (int i = 0; i < 10; ++i) require(stalled_update() == Return::OK, "Zero period was treated as a fault");
+    require(std::all_of(interfaces.commands.begin(), interfaces.commands.end(), [](double v) { return v == 4.0; }),
+            "Zero period did not hold the last efforts");
+    require(update() == Return::OK, "Update after zero periods failed");
+    for (int i = 0; i < 19; ++i) require(stalled_update() == Return::OK, "Elapsed time did not reset the stall count");
+    bool stalled = false;
+    for (int i = 0; i < 3 && !stalled; ++i) stalled = stalled_update() == Return::ERROR;
+    require(stalled && interfaces.zero(), "Stalled clock was not stopped with zero effort");
+    controller->get_node()->deactivate();
+    interfaces.assign(*controller, posture);
+    require(controller->get_node()->activate().label() == "active", "Rearm after stalled clock failed");
     require(interfaces.zero(), "Idle controller commanded nonzero effort");
 
     auto client_node = std::make_shared<rclcpp::Node>("lifecycle_client", "/lifecycle_gate");
