@@ -1,4 +1,4 @@
-# ROS 2 MPC integration contract
+# ROS 2 MPC controller contract
 
 The ROS 2 controller accepts the embedded `wolf_planner` through its existing
 `EXT` mode. Build the matching `wolf_wbid` and `wolf_controller_core` revisions:
@@ -90,9 +90,8 @@ configuration overrides or runtime changes.
 | `mode` | Planner contact bits: LF=8, RF=4, LH=2, RH=1 |
 | `time` | Accumulated controller update periods in seconds, including dropped publications |
 
-Slice endpoints in this table are exclusive. This corrects the previous
-48-input publication and the incorrect LH/RF contact bits. The first six state
-entries are normalized momentum, not a replacement vector of base velocities.
+Slice endpoints are exclusive. Both vectors contain exactly 24 values.
+The first six state entries are normalized momentum, not base velocities.
 
 `mpc_contact_names` defaults to feet with the `lf`, `lh`, `rf`, `rh` prefixes,
 in that order. `mpc_joint_names` defaults to the SRDF leg joints in the same limb
@@ -104,9 +103,9 @@ while the controller is configured. An invalid mapping disables only MPC
 observation publication and emits a warning; the normal controller remains
 available.
 
-`wolf_controller/contact_forces` now has the `world` frame for its positions,
-measured forces and desired forces. Consumers that previously assumed base-frame
-positions must use the message frame or transform explicitly. In EXT, desired
+`wolf_controller/contact_forces` uses the `world` frame for its positions,
+measured forces and desired forces. Consumers must respect the message frame
+or transform explicitly. In EXT, desired
 contact flags describe the inverse-dynamics contact constraints.
 
 ## References and lifecycle

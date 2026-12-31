@@ -2,17 +2,16 @@
 
 ## Ownership and timing
 
-The supported deployment owns **one WoLF core per process**. The retained core
-still has shared configuration and robot-name storage. Construction rejects a
+The supported deployment owns **one WoLF core per process**. The core has
+process-wide configuration and robot-name storage. Construction rejects a
 second concurrent core before it can modify those values or the shared local
 parameter context. Cleanup releases the lease only after runtime destruction;
 the same process can then configure a new core.
 
 Separate controller managers inside the same Gazebo server do not isolate this
 storage. Multiple WoLF robots require separate operating-system processes,
-including separate Gazebo server processes. The supported MPC lane uses one
-Vision60. A future multi-core deployment needs an explicit per-instance core
-context; changing namespaces alone is insufficient.
+including separate Gazebo server processes. Namespaces alone do not isolate
+cores.
 
 `configure` parses the robot model, constructs the core, allocates WBID tasks and
 solvers, loads task parameters, and creates ROS endpoints. URDF and SRDF can be
@@ -116,7 +115,7 @@ Other setters and `set_control_mode` report **admission**, with application on t
 next update. Callers must observe `controller_state.current_mode` to confirm
 adoption. `MPC` and `EXT` are equivalent guarded requests: both require current
 ACTIVE-state readiness and all eleven reference topics (contacts plus ten WBID
-channels). The mode is rechecked on application. No legacy EXT bypass remains.
+channels). The mode is rechecked on application, including requests named EXT.
 Emergency stop bypasses a full command queue and is processed before all queued
 commands on the next cycle. It uses the existing ANOMALY/stand-down response;
 it is not a hardware power disconnect.
