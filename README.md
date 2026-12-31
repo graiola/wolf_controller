@@ -21,8 +21,7 @@ From a setup checkout, build the image and launch the robot:
 
 The deployed image contains installed packages and numerical libraries. Its
 entrypoint loads the installed ROS environment; startup does not compile a
-workspace. WoLF deployment uses Docker images, with no WoLF Debian package or
-host ROS workspace installation. See setup's README for image build options,
+workspace. WoLF deploys as a compiled Docker image. See setup's README for image build options,
 prepared offline inputs and the Linux X11 setup required by `--gui`.
 
 The robot launch starts both processes in the same namespace and clock. The
@@ -48,8 +47,8 @@ the default setup supplies their combined runtime closure. The generic
 `wolf_controller_bringup.launch.xml` remains available for robot adapters with
 the same paired defaults. An explicit `planner_urdf_file` override is an
 advanced option: its physical model must match the controller's payload and
-joint contract. Arms remain outside the locomotion integration and fail visibly
-when selected for paired MPC.
+joint contract. Paired MPC accepts four contacts and twelve leg joints; selecting an arm is
+rejected.
 
 Only one WoLF core may be configured in a process. Multiple namespaces or
 controller managers inside the same Gazebo process do not isolate core state;
@@ -67,9 +66,8 @@ preserve the existing Spot/Go1 defaults. Controller YAML is resolved into a
 separate output file, including its parent directories on a fresh installation.
 
 The plugin exports `wolf_controller/WolfController` as a
-`controller_interface::ControllerInterface`. ROS 1 sources, build branches and
-plugin exports, and the RT GUI/logger integrations have been removed. RViz and
-PlotJuggler remain optional ROS 2 visualization tools. The separate `plot_node`
+`controller_interface::ControllerInterface`. RViz and PlotJuggler are optional
+visualization tools. The separate `plot_node`
 executable links RViz visual tools; the controller plugin and its public CMake
 exports do not require RViz, Qt or Ogre.
 

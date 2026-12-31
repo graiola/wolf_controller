@@ -581,7 +581,7 @@ bool WolfController::readJoints()
     if (!std::isfinite(pos) || !std::isfinite(vel)) return false;
     controller_->setJointPosition(i+FLOATING_BASE_DOFS, pos);
     controller_->setJointVelocity(i+FLOATING_BASE_DOFS, vel);
-    controller_->setJointAcceleration(i+FLOATING_BASE_DOFS, 0.0); // FIXME
+    controller_->setJointAcceleration(i+FLOATING_BASE_DOFS, 0.0); // The joint state interface has no acceleration measurement.
     controller_->setJointEffort(i+FLOATING_BASE_DOFS, effort_for_estimation);
   }
   return true;
@@ -638,10 +638,10 @@ controller_interface::return_type WolfController::update(const rclcpp::Time& tim
     return controller_interface::return_type::ERROR;
   }
   const double dt = period.seconds();
-  // An idle controller commands zero effort, so a paused or jumping clock cannot
-  // hurt: skip the cycle. Otherwise controller_manager may still run two cycles
-  // on the same simulation time, so hold the last efforts, but only for as many
-  // cycles as span max_update_period at the nominal rate.
+  // IDLE commands zero effort; skip zero periods and overruns after checking inputs.
+  // Other states may hold the last efforts across repeated zero periods only
+  // within the nominal-cycle max_update_period budget. Backward time and
+  // invalid sensor values remain errors in every state.
   const bool idle = controller_->getStateMachine()->getCurrentState() == StateMachine::IDLE;
   const bool zero_period = dt == 0.0;
   const bool overrun = dt > max_update_period_;
