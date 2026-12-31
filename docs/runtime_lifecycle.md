@@ -124,6 +124,11 @@ A multithreaded executor permits emergency-stop service execution while a postur
 service awaits completion. The control loop itself never waits for a ROS service
 response or a posture callback.
 
+Arm gain parameters are declared from the configured model. Impedance gains
+are under `gains.Kp_arm.jN` and `gains.Kd_arm.jN` in model order, starting at
+zero. Cartesian gains are under `gains.<end_effector>`. See the WBID package
+for the stamped arm reference and hold behavior.
+
 ## Native validation
 
 Run these source-build checks inside a prepared builder/development container.

@@ -209,6 +209,7 @@ private:
 
   void stopPublisher();
   void clearRuntime();
+  void declareCartesianGains(const std::string& task);
   void zeroEffortCommands();
   void captureOdometry(const rclcpp::Time& time);
   void odomPublisher();

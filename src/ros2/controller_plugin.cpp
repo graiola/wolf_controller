@@ -76,6 +76,19 @@ void WolfController::clearRuntime()
   odometry_snapshot_ = OdometrySnapshot{};
 }
 
+void WolfController::declareCartesianGains(const std::string& task)
+{
+  const auto prefix = "gains." + task + ".";
+  auto_declare<std::string>(prefix + "type", "");
+  auto_declare<double>(prefix + "lambda1", NAN);
+  auto_declare<double>(prefix + "lambda2", NAN);
+  auto_declare<double>(prefix + "weight", NAN);
+  for (const auto& axis : wolf_controller_utils::_cartesian_names) {
+    auto_declare<double>(prefix + "Kp." + axis, NAN);
+    auto_declare<double>(prefix + "Kd." + axis, NAN);
+  }
+}
+
 rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfController::on_init()
 {
   try
@@ -145,20 +158,8 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     auto_declare<double>("gains.Kd_leg.hfe",       NAN);
     auto_declare<double>("gains.Kd_leg.kfe",       NAN);
 
-    std::vector<std::string> cartesian_tasks = {"lf_foot", "rf_foot", "lh_foot", "rh_foot", "waist"};
-    for(const auto& cart_task : cartesian_tasks)
-    {
-      auto_declare<std::string>("gains."+cart_task+".type", "");
-      auto_declare<double>("gains."+cart_task+".lambda1", NAN);
-      auto_declare<double>("gains."+cart_task+".lambda2", NAN);
-      auto_declare<double>("gains."+cart_task+".weight",  NAN);
-
-      for(const auto& axis_name : wolf_controller_utils::_cartesian_names)
-      {
-        auto_declare<double>("gains."+cart_task+".Kp."+axis_name, NAN);
-        auto_declare<double>("gains."+cart_task+".Kd."+axis_name, NAN);
-      }
-    }
+    for (const auto* task : {"lf_foot", "rf_foot", "lh_foot", "rh_foot", "waist"})
+      declareCartesianGains(task);
 
     const std::vector<std::string> wrench_tasks = {"lf_foot_wrench", "rf_foot_wrench", "lh_foot_wrench", "rh_foot_wrench"};
     for(const auto& wrench_task : wrench_tasks)
@@ -327,8 +328,27 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     // Initialize the exclusively owned controller core.
     if (!controller_->init(period_, urdf, srdf, robot_name_))
       throw std::runtime_error("Controller core initialization failed");
+    auto* model = controller_->getRobotModel();
     joint_names_ = controller_->getJointNames();
-    if (joint_names_.empty()) throw std::runtime_error("The model has no actuated joints");
+    if (joint_names_.empty() ||
+        static_cast<int>(joint_names_.size()) != model->getJointNum() - FLOATING_BASE_DOFS) {
+      throw std::invalid_argument("The semantic model must name every actuated joint");
+    }
+    for (std::size_t index = 0; index < joint_names_.size(); ++index) {
+      if (model->getJointIndex(joint_names_[index]) != FLOATING_BASE_DOFS + static_cast<int>(index)) {
+        throw std::invalid_argument("Invalid actuator coordinate for " + joint_names_[index]);
+      }
+    }
+    for (const auto& end_effector : model->getEndEffectorNames())
+      declareCartesianGains(end_effector);
+    for (const auto& arm : model->getArmNames()) {
+      const auto count = model->getLimbJointsIds(arm).size();
+      for (std::size_t index = 0; index < count; ++index) {
+        const auto suffix = ".j" + std::to_string(index);
+        auto_declare<double>("gains.Kp_arm" + suffix, NAN);
+        auto_declare<double>("gains.Kd_arm" + suffix, NAN);
+      }
+    }
     // Allocate solvers, task nodes and parameter interfaces during configuration,
     // never from the periodic control loop.
     controller_->getIDProblem()->init(robot_name_, period_);
@@ -665,6 +685,7 @@ controller_interface::return_type WolfController::update(const rclcpp::Time& tim
 
   devices_.writeToOutput(dt);
   ros_wrapper_->updateExternalReferences();
+  controller_->getIDProblem()->setArmReferenceTime(time.nanoseconds());
   controller_->update(dt);
   const auto& efforts = controller_->getDesiredJointEfforts();
   if (!efforts.allFinite()) {
