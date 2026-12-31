@@ -79,6 +79,7 @@ inline bool reorderContacts(const std::vector<std::string>& expected,
   return true;
 }
 
+// Only external control requires this stream. Invalid ages or timeouts fail closed.
 inline bool contactReferenceExpired(bool external_mode, bool has_reference,
                                     double age_seconds, double timeout_seconds) {
   return external_mode && (!has_reference || !std::isfinite(age_seconds) ||
@@ -91,6 +92,7 @@ inline bool allowMpcStart(bool controller_active, bool has_contacts,
   return controller_active && has_contacts && contacts_adopted && contacts_fresh && references_fresh;
 }
 
+// Missing or stale references stop active external control or cancel a pending transition.
 enum class WatchdogAction { None, CancelPending, StopActive };
 
 inline WatchdogAction referenceWatchdogAction(bool external, bool pending_external,
