@@ -429,6 +429,11 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
     const auto publisher = controller_node->create_publisher<Diagnostics>(
       "wolf_controller/support_selection", rclcpp::QoS(4));
     support_selection_pub_ = std::make_shared<realtime_tools::RealtimePublisher<Diagnostics>>(publisher);
+    using Pose = geometry_msgs::msg::PoseStamped;
+    const auto waist_publisher = controller_node->create_publisher<Pose>(
+      "wolf_controller/support_waist_reference", rclcpp::QoS(4));
+    support_waist_reference_pub_ = std::make_shared<realtime_tools::RealtimePublisher<Pose>>(waist_publisher);
+    support_waist_reference_pub_->msg_.header.frame_id = WORLD_FRAME_NAME;
     auto& status = support_selection_pub_->msg_.status.emplace_back();
     status.name = "WoLF inverse dynamics support selection";
     for (const auto& foot : controller_->getRobotModel()->getFootNames()) {
@@ -1111,15 +1116,29 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
   }
 
   if (support_selection_pub_ && support_selection_pub_->trylock()) {
-    const auto state = controller_->getStateMachine()->getCurrentState();
     const auto* problem = controller_->getIDProblem();
-    const bool solving = problem && (state == wolf_controller::StateMachine::ACTIVE ||
-      state == wolf_controller::StateMachine::STANDING_UP || state == wolf_controller::StateMachine::STANDING_DOWN);
+    const bool solving = problem && controller_->appliedInverseDynamics();
     for (auto& entry : support_selection_pub_->msg_.status.front().values) {
       entry.value.front() = solving && problem->isContactEnabled(entry.key) ? '1' : '0';
     }
     support_selection_pub_->msg_.header.stamp = time;
     support_selection_pub_->unlockAndPublish();
+  }
+
+  if (support_waist_reference_pub_ && support_waist_reference_pub_->trylock()) {
+    Eigen::Affine3d reference;
+    controller_->getIDProblem()->getWaistTask()->getReference(reference);
+    auto& message = support_waist_reference_pub_->msg_;
+    message.header.stamp = time;
+    message.pose.position.x = reference.translation().x();
+    message.pose.position.y = reference.translation().y();
+    message.pose.position.z = reference.translation().z();
+    const Eigen::Quaterniond rotation(reference.linear());
+    message.pose.orientation.x = rotation.x();
+    message.pose.orientation.y = rotation.y();
+    message.pose.orientation.z = rotation.z();
+    message.pose.orientation.w = rotation.w();
+    support_waist_reference_pub_->unlockAndPublish();
   }
 
   if(terrain_estimation_pub_.get() && terrain_estimation_pub_->trylock())
