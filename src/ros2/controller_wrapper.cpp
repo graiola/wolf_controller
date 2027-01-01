@@ -213,6 +213,11 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
                 controller_node->get_namespace(), default_cutoff_freq_qdot);
   }
 
+  bool require_measured_touchdown = false;
+  controller_node->get_parameter("wpg_require_measured_touchdown", require_measured_touchdown);
+  controller_->getGaitGenerator()->requireMeasuredTouchdown(require_measured_touchdown);
+  controller_->getStateEstimator()->confirmModelContacts(require_measured_touchdown);
+
   if (controller_->getRobotModel()->getNumberArms() > 0) {
     // Limit swing height and speed for a loaded Spot stance.
     double arm_swing_frequency = 3.0;
