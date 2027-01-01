@@ -354,7 +354,7 @@ def test_public_simulator_bringup_publishes_control_interfaces(expand, robot, ar
         ({}, 0.0),
         ({"arm_name": "kinova"}, 0.12),
         ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1"}, 0.17),
-        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1", "initial_xyz": "[0,0,0.2]"}, 0.2),
+        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1", "initial_xyz": "[0.0,0.0,0.2]"}, 0.2),
     ],
 )
 def test_spot_simulator_uses_profile_specific_spawn_clearance(expand, arguments, height):
