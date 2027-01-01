@@ -47,6 +47,7 @@
     <arg name="publish_odom_msg" default="true" description="publish nav_msgs/Odometry message from the controller"/>
     <arg name="publish_odom_tf"  default="true" description="publish the odom tf frame from the controller"/>
     <arg name="controller_params" default="$(find-pkg-share $(var robot_model)_description)/params/$(var robot_model)_params.ros2.yaml" description="ros2 controller params file"/>
+    <arg name="wpg_require_measured_touchdown" default="false" description="require model-estimated WPG support where the robot configuration enables it"/>
     <arg name="controller_params_file" default="/tmp/wolf_controller_params/$(var robot_model)_params_$(var robot_name).ros2.yaml" description="shared resolved ROS2 controller params file"/>
 
     <!-- Planner arguments -->
@@ -73,6 +74,7 @@
         MAX_VEL_YAW=$(var max_vel_yaw)
         PUBLISH_ODOM_MSG=$(var publish_odom_msg)
         PUBLISH_ODOM_TF=$(var publish_odom_tf)
+        WPG_REQUIRE_MEASURED_TOUCHDOWN=$(var wpg_require_measured_touchdown)
         TF_PREFIX=$(var robot_name)"/>
 
     <timer period="20.0">

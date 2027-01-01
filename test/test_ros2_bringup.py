@@ -464,3 +464,17 @@ def test_vision60_can_explicitly_publish_geometry_for_a_non_gazebo_consumer(expa
     simulator = ET.fromstring(nodes["/gazebo_robot_description"]["description"])
     assert simulator.find("ros2_control") is not None
     assert simulator.find(".//sensor[@name='imu'][@type='imu']") is not None
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_spot_contact_profile_reaches_the_resolved_controller_parameters(expand, tmp_path, required):
+    try:
+        share = Path(get_package_share_directory("spot_description"))
+    except PackageNotFoundError:
+        pytest.skip("Spot description is not installed")
+    resolved = tmp_path / "spot-controller.yaml"
+    expand(entrypoint=share / "launch/controller.launch.xml", launch_planner="false", real=True,
+           arm_name="kinova", input_device="none", controller_params_file=str(resolved),
+           wpg_require_measured_touchdown=str(required).lower())
+    params = yaml.safe_load(resolved.read_text())["/wolf_controller"]["ros__parameters"]
+    assert params["wpg_require_measured_touchdown"] is required
