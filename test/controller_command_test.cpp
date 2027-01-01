@@ -124,6 +124,14 @@ void test(const std::string& urdf, const std::string& srdf) {
     Spinner parameter_services(node, parameter_client);
     core.getIDProblem()->init("routing_gate", 0.005);
   }
+  const auto& foot = core.getIDProblem()->getFootTasks().at("lf_foot");
+  Eigen::Affine3d reported_pose;
+  foot->getActualPose(reported_pose);
+  Eigen::Affine3d measured_pose;
+  require(core.getRobotModel()->getPose("lf_foot", measured_pose), "Physical fixture foot lookup failed");
+  require(measured_pose.translation().norm() > 0.01, "Physical fixture cannot distinguish a default task pose");
+  require(reported_pose.matrix().isApprox(measured_pose.matrix()),
+          "Cartesian task actual pose did not match the measured model");
   ControllerRosWrapper wrapper(node, &core);
   DevicesHandler devices;
   devices.addDevice(DevicesHandler::HIGH, std::make_shared<TwistHandler>(node, &core, "wolf_controller/priority_twist"));
