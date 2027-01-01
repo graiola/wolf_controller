@@ -650,6 +650,7 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
               message->header.frame_id != WORLD_FRAME_NAME || message->epoch != epoch ||
               message->sequence == 0 || (last_coupled_policy_epoch_ == epoch &&
                                          message->sequence <= last_coupled_policy_sequence_)) return;
+          if (message->header.stamp.sec < 0 || message->header.stamp.nanosec >= 1'000'000'000u) return;
           const auto age = (clock->now() - rclcpp::Time(message->header.stamp, clock->get_clock_type())).seconds();
           if (age < 0.0 || age > contact_reference_timeout_) return;
           const auto vector = [](const auto& value) { return Eigen::Vector3d(value.x, value.y, value.z); };
