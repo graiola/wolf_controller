@@ -7,7 +7,6 @@
     <arg name="sensors"            default="false" description="activate robot's sensors"/>
     <arg name="frame_prefix" default="$(eval '\'$(var robot_name)/\' if \'$(var robot_name)\' else \'\'')" description="prefix for robot-state-publisher frame IDs"/>
     <arg name="namespace_tf" default="false" description="publish local TF on the robot namespace instead of global TF topics"/>
-    <arg name="robot_description_gazebo" default="false" description="include simulator/control interfaces on RSP's robot_description topic for external spawning"/>
     <arg name="period"             default="0.001" description="controller period"/>
     <arg name="arm_name"           default=""      description="[kinova]"/>
     <arg name="max_vel_x"          default="0.8"   description="maximum linear velocity x" />
@@ -23,6 +22,7 @@
     <arg name="gazebo_debug"  default="false"    description="increase Gazebo Sim log verbosity"/>
     <arg name="engine"        default="dart"     description="Gazebo Harmonic physics engine"/>
     <arg name="spawn_robot"   default="true"     description="spawn the robot in Gazebo Sim"/>
+    <arg name="robot_description_gazebo" default="$(var spawn_robot)" description="publish simulator control interfaces on the robot description topic"/>
     <arg name="initial_xyz"   default="[0,0,0]"  description="initial robot xyz position in the world"/>
     <arg name="initial_rpy"   default="[0,0,0]"  description="initial robot rpy position in the world"/>
     <arg name="world_name"    default="empty"    description="world name"/>

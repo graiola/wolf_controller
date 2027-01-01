@@ -329,6 +329,21 @@ def test_robot_entrypoint_controller_only(expand, robot):
     assert "wolf_planner" not in lookups
 
 
+@pytest.mark.parametrize("robot,arm,count", [("spot", "", 12), ("go1", "", 12), ("spot", "kinova", 16)])
+def test_public_simulator_bringup_publishes_control_interfaces(expand, robot, arm, count):
+    try:
+        share = Path(get_package_share_directory(robot + "_description"))
+    except PackageNotFoundError:
+        pytest.skip("robot descriptions are not installed; run again in the combined workspace")
+    nodes, _, _ = expand(entrypoint=share / "launch/controller.launch.xml", real=True,
+                         launch_planner="false", arm_name=arm, input_device="none")
+    published = ET.fromstring(nodes["/robot_state_publisher"]["parameters"]["robot_description"])
+    simulator = ET.fromstring(nodes["/gazebo_robot_description"]["description"])
+    hardware_joints = [joint.get("name") for joint in published.findall("ros2_control/joint")]
+    assert len(set(hardware_joints)) == count
+    assert hardware_joints == [joint.get("name") for joint in simulator.findall("ros2_control/joint")]
+
+
 @pytest.mark.parametrize("robot_name", ["", "fleet/vision60"])
 @pytest.mark.parametrize("sensors", ["false", "true"])
 @pytest.mark.parametrize("use_sim_time", ["false", "true"])

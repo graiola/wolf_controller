@@ -26,6 +26,10 @@ and ten IMU states (quaternion, angular velocity and linear acceleration). A
 partial interface set never becomes an active controller. `use_contact_sensors`
 is rejected because this plugin does not implement external contact-state
 interfaces; the state estimator computes contacts.
+When bringup spawns the robot, the state publisher's robot-description topic
+includes the same simulator hardware interfaces as the spawn description.
+An external consumer can select geometry-only output with
+`robot_description_gazebo:=false`.
 
 Each successful activation enters `IDLE` with zero efforts, discards buffered
 velocity commands, and invalidates the MPC reference generation. It requires an
