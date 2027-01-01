@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <limits>
+#include <random>
 #include <string_view>
 
 
@@ -61,6 +63,13 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
     controller_node->declare_parameter<std::string>("mpc_contract_profile", "");
   const auto profile = controller_node->get_parameter("mpc_contract_profile").as_string();
   coupled_mpc_ = profile == CoupledObservation::PROFILE;
+  if (coupled_mpc_) {
+    // A replacement process must not accept buffered policies from a
+    // preceding controller that started its lifecycle counter at zero.
+    std::random_device entropy;
+    std::uniform_int_distribution<std::uint64_t> epoch(1, std::numeric_limits<std::uint64_t>::max() / 2);
+    coupled_epoch_.store(epoch(entropy), std::memory_order_relaxed);
+  }
   if (!profile.empty() && !coupled_mpc_)
     throw std::invalid_argument("Unsupported MPC contract profile");
   const int contract_version = coupled_mpc_ ? CoupledObservation::VERSION : 2;
@@ -225,6 +234,9 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
   controller_node->get_parameter("wpg_require_measured_touchdown", require_measured_touchdown);
   controller_->getGaitGenerator()->requireMeasuredTouchdown(require_measured_touchdown);
   controller_->getStateEstimator()->confirmModelContacts(require_measured_touchdown);
+  if (!controller_node->has_parameter("powered_park"))
+    controller_node->declare_parameter<bool>("powered_park", false);
+  controller_->enablePoweredPark(controller_node->get_parameter("powered_park").as_bool());
 
   if (controller_->getRobotModel()->getNumberArms() > 0) {
     // Limit swing height and speed for a loaded Spot stance.
@@ -860,6 +872,13 @@ bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::
     response->message = "Controller fault active; wait for IDLE before requesting a transition";
     return false;
   }
+  if (type == CommandType::ResetBase && coupled_mpc_ &&
+      (observed_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::EXT ||
+       requested_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::EXT)) {
+    response->success = false;
+    response->message = "Stand down and stand up to return to WPG Cartesian control";
+    return false;
+  }
   if (type == CommandType::StandUp && current_state == wolf_controller::StateMachine::IDLE &&
       controller_->getRobotModel()->getNumberArms() > 0 && !controller_->armJointsClearOfStops()) {
     response->success = false;
@@ -881,7 +900,9 @@ bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::
     if (completed_operation_.load(std::memory_order_acquire) < id) return false;
     const auto state = observed_state_.load(std::memory_order_acquire);
     if (type == CommandType::StandUp) return state == wolf_controller::StateMachine::ACTIVE;
-    if (type == CommandType::StandDown) return state == wolf_controller::StateMachine::IDLE;
+    if (type == CommandType::StandDown) {
+      return state == wolf_controller::StateMachine::IDLE || state == wolf_controller::StateMachine::PARKED;
+    }
     return observed_mode_.load() != wolf_controller::ControllerCore::RESET &&
       requested_mode_.load() != wolf_controller::ControllerCore::RESET;
   };
@@ -1006,6 +1027,11 @@ bool ControllerRosWrapper::setStepHeightCB(const Float32Request::SharedPtr req, 
 bool ControllerRosWrapper::switchControlModeCB(const TriggerRequest::SharedPtr, TriggerResponse::SharedPtr res)
 {
   const bool to_mpc = requested_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::WPG;
+  if (coupled_mpc_ && !to_mpc) {
+    res->success = false;
+    res->message = "Stand down and stand up to return to WPG Cartesian control";
+    return false;
+  }
   res->success = (!to_mpc || mpcReady()) && enqueue(to_mpc ? CommandType::Mpc : CommandType::Wpg);
   res->message = res->success ? "Mode request accepted" : "Controller inactive or MPC references not ready";
   return res->success;
@@ -1014,8 +1040,11 @@ bool ControllerRosWrapper::switchControlModeCB(const TriggerRequest::SharedPtr, 
 bool ControllerRosWrapper::setControlModeCB(const StringRequest::SharedPtr req, StringResponse::SharedPtr res)
 {
   res->success = false;
-  if (req->data == "WPG") res->success = enqueue(CommandType::Wpg);
-  if (req->data == "RESET") res->success = enqueue(CommandType::ResetBase);
+  const bool coupled_session = coupled_mpc_ &&
+      (observed_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::EXT ||
+       requested_mode_.load(std::memory_order_acquire) == wolf_controller::ControllerCore::EXT);
+  if (!coupled_session && req->data == "WPG") res->success = enqueue(CommandType::Wpg);
+  if (!coupled_session && req->data == "RESET") res->success = enqueue(CommandType::ResetBase);
   if ((!coupled_mpc_ && (req->data == "MPC" || req->data == "EXT")) ||
       (coupled_mpc_ && req->data == "LOCO_MANIPULATION"))
     res->success = mpcReady() && enqueue(CommandType::Mpc);
@@ -1087,13 +1116,19 @@ void ControllerRosWrapper::applyCommands()
       case CommandType::SetHeight: controller_->getFootholdsPlanner()->setStepHeight(command.value); break;
       case CommandType::IncreaseHeight: controller_->getFootholdsPlanner()->increaseStepHeight(); break;
       case CommandType::DecreaseHeight: controller_->getFootholdsPlanner()->decreaseStepHeight(); break;
-      case CommandType::Wpg: controller_->selectControlMode("WPG"); break;
+      case CommandType::Wpg:
+        if (!coupled_mpc_ || controller_->getRequestedControlMode() != wolf_controller::ControllerCore::EXT)
+          controller_->selectControlMode("WPG");
+        break;
       case CommandType::Mpc:
         if (mpcReady() && (coupled_mpc_ ? controller_->getIDProblem()->hasCoupledReference()
                                       : controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_)))
           controller_->selectControlMode("EXT");
         break;
-      case CommandType::ResetBase: controller_->resetBase(); break;
+      case CommandType::ResetBase:
+        if (!coupled_mpc_ || controller_->getRequestedControlMode() != wolf_controller::ControllerCore::EXT)
+          controller_->resetBase();
+        break;
       case CommandType::SwitchGait: controller_->switchGait(); break;
       case CommandType::SwitchPosture: controller_->switchPosture(); break;
       case CommandType::StandUp: controller_->selectPosture("UP"); break;

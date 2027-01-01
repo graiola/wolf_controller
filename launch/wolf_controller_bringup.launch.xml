@@ -51,6 +51,7 @@
     <arg name="controller_params_file" default="/tmp/wolf_controller_params/$(var robot_model)_params_$(var robot_name).ros2.yaml" description="shared resolved ROS2 controller params file"/>
 
     <!-- Planner arguments -->
+    <arg name="powered_park" default="false" description="hold the lowered posture under power after stand-down"/>
     <arg name="mpc_contract_profile" default="" description="optional versioned MPC model profile"/>
     <arg name="launch_planner"  default="true" description="start the paired MPC planner; false keeps controller-only bringup"/>
     <arg name="planner_config_package" default="wolf_planner" description="package owning the selected planner model/configuration"/>
@@ -76,6 +77,7 @@
         PUBLISH_ODOM_MSG=$(var publish_odom_msg)
         PUBLISH_ODOM_TF=$(var publish_odom_tf)
         WPG_REQUIRE_MEASURED_TOUCHDOWN=$(var wpg_require_measured_touchdown)
+        POWERED_PARK=$(var powered_park)
         MPC_CONTRACT_PROFILE=$(var mpc_contract_profile)
         TF_PREFIX=$(var robot_name)"/>
 
@@ -106,6 +108,8 @@
     <group>
     <push-ros-namespace namespace="$(var robot_name)"/>
     <set_parameter name="use_sim_time" value="$(var use_sim_time)"/>
+    <!-- Retry broadcaster discovery before the Kinova simulator reset hold ends. -->
+    <let name="joint_broadcaster_service_timeout" value="$(eval '3.0 if \'$(var robot_description_gazebo)\' == \'true\' and \'$(var arm_name)\' == \'kinova\' else 30.0')"/>
     <set_remap from="/tf" to="tf" if="$(var namespace_tf)"/>
     <set_remap from="/tf_static" to="tf_static" if="$(var namespace_tf)"/>
 
@@ -184,7 +188,7 @@
                         -c /controller_manager
                         --controller-manager-timeout 120.0
                         --switch-timeout 120.0
-                        --service-call-timeout 30.0"/>
+                        --service-call-timeout $(var joint_broadcaster_service_timeout)"/>
 
             <!-- Timer callbacks outlive this group: keep namespace and clock explicit. -->
             <timer period="$(var controller_start_delay)">
@@ -208,7 +212,7 @@
                         -c /$(var robot_name)/controller_manager
                         --controller-manager-timeout 120.0
                         --switch-timeout 120.0
-                        --service-call-timeout 30.0"/>
+                        --service-call-timeout $(var joint_broadcaster_service_timeout)"/>
 
             <timer period="$(var controller_start_delay)">
             <node pkg="controller_manager" exec="spawner"

@@ -112,6 +112,7 @@ rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn WolfCo
     auto_declare<double>("default_swing_frequency", 3.0);
     auto_declare<double>("default_contact_threshold", 50.0);
     auto_declare<bool>("wpg_require_measured_touchdown", false);
+    auto_declare<bool>("powered_park", false);
     auto_declare<double>("arm_wpg_swing_frequency", 3.0);
     auto_declare<double>("arm_wpg_step_height", 0.06);
     auto_declare<double>("default_step_height", 0.05);

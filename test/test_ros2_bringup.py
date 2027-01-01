@@ -204,6 +204,8 @@ def test_combined_bringup_namespace_and_clock(expand, installed_planner, robot_n
     for name in ("joint_state_broadcaster_spawner", "wolf_controller_spawner"):
         command = nodes[prefix + "/" + name]["command"]
         assert command[command.index("-c") + 1] == prefix + "/controller_manager"
+    command = nodes[prefix + "/joint_state_broadcaster_spawner"]["command"]
+    assert command[command.index("--service-call-timeout") + 1] == "30.0"
     assert nodes[prefix + "/keyboard_node"]["executable_path"].endswith(
         "/wolf_controller/keyboard_node")
     assert nodes[prefix + "/wolf_plot_node"]["executable_path"].endswith(
@@ -341,6 +343,8 @@ def test_public_simulator_bringup_publishes_control_interfaces(expand, robot, ar
     simulator = ET.fromstring(nodes["/gazebo_robot_description"]["description"])
     hardware_joints = [joint.get("name") for joint in published.findall("ros2_control/joint")]
     assert len(set(hardware_joints)) == count
+    command = nodes["/joint_state_broadcaster_spawner"]["command"]
+    assert command[command.index("--service-call-timeout") + 1] == ("3.0" if arm == "kinova" else "30.0")
     assert hardware_joints == [joint.get("name") for joint in simulator.findall("ros2_control/joint")]
 
 
@@ -475,6 +479,7 @@ def test_spot_contact_profile_reaches_the_resolved_controller_parameters(expand,
     resolved = tmp_path / "spot-controller.yaml"
     expand(entrypoint=share / "launch/controller.launch.xml", launch_planner="false", real=True,
            arm_name="kinova", input_device="none", controller_params_file=str(resolved),
-           wpg_require_measured_touchdown=str(required).lower())
+           wpg_require_measured_touchdown=str(required).lower(), powered_park=str(required).lower())
     params = yaml.safe_load(resolved.read_text())["/wolf_controller"]["ros__parameters"]
     assert params["wpg_require_measured_touchdown"] is required
+    assert params["powered_park"] is required
