@@ -51,6 +51,7 @@
     <arg name="controller_params_file" default="/tmp/wolf_controller_params/$(var robot_model)_params_$(var robot_name).ros2.yaml" description="shared resolved ROS2 controller params file"/>
 
     <!-- Planner arguments -->
+    <arg name="mpc_contract_profile" default="" description="optional versioned MPC model profile"/>
     <arg name="launch_planner"  default="true" description="start the paired MPC planner; false keeps controller-only bringup"/>
     <arg name="planner_config_package" default="wolf_planner" description="package owning the selected planner model/configuration"/>
     <arg name="planner_config_directory" default="" description="configuration directory relative to its package share"/>
@@ -75,6 +76,7 @@
         PUBLISH_ODOM_MSG=$(var publish_odom_msg)
         PUBLISH_ODOM_TF=$(var publish_odom_tf)
         WPG_REQUIRE_MEASURED_TOUCHDOWN=$(var wpg_require_measured_touchdown)
+        MPC_CONTRACT_PROFILE=$(var mpc_contract_profile)
         TF_PREFIX=$(var robot_name)"/>
 
     <timer period="20.0">
@@ -87,6 +89,7 @@
             <arg name="sensors" value="$(var sensors)"/>
             <arg name="period" value="$(var period)"/>
             <arg name="arm_name" value="$(var arm_name)"/>
+            <arg name="mpc_contract_profile" value="$(var mpc_contract_profile)"/>
             <arg name="config_package" value="$(var planner_config_package)"/>
             <arg name="config_directory" value="$(var planner_config_directory)"/>
             <arg name="planner_type" value="$(var planner_type)"/>

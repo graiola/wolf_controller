@@ -28,6 +28,8 @@
 #include <wolf_msgs/msg/capture_point.hpp>
 #include <wolf_msgs/msg/controller_state.hpp>
 #include <wolf_msgs/msg/mpc_observation.hpp>
+#include <wolf_msgs/msg/loco_manipulation_observation.hpp>
+#include <wolf_msgs/msg/loco_manipulation_policy.hpp>
 #include <wolf_msgs/srv/float32.hpp>
 #include <wolf_msgs/srv/string.hpp>
 
@@ -123,6 +125,20 @@ protected:
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::CapturePoint>> capture_point_pub_;
     /** @brief Real time publisher - MPC observation */
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::MpcObservation>> mpc_observation_pub_;
+    std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::LocoManipulationObservation>> coupled_observation_pub_;
+    rclcpp::Subscription<wolf_msgs::msg::LocoManipulationPolicy>::SharedPtr coupled_policy_sub_;
+    struct CoupledPolicySample {
+      wolf_wbid::IDProblem::CoupledReference reference;
+      std::chrono::steady_clock::time_point received{};
+      std::uint64_t epoch{0};
+      bool valid{false};
+    };
+    realtime_tools::RealtimeBuffer<CoupledPolicySample> coupled_policy_;
+    std::atomic<std::uint64_t> coupled_epoch_{1};
+    std::uint64_t last_coupled_policy_epoch_{0};
+    std::uint64_t last_coupled_policy_sequence_{0};
+    bool coupled_mpc_{false};
+    void updateCoupledReference();
 
     struct ContactReference {
       std::array<bool, wolf_controller::mpc_contract::kContactCount> states{};
@@ -137,7 +153,7 @@ protected:
     std::atomic<bool> contact_reference_adopted_{false};
     bool contact_watchdog_stopped_{false};
     std::vector<std::string> mpc_contact_names_;
-    std::array<std::size_t, wolf_controller::mpc_contract::kJointCount> mpc_joint_indices_{};
+    std::vector<std::size_t> mpc_joint_indices_;
     double mpc_time_{0.0};
     std::atomic<std::uint64_t> reference_generation_{1};
     std::atomic<bool> active_{false};

@@ -56,13 +56,21 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
     controller_node->declare_parameter<std::string>("robot_imu_name", controller_ptr->getRobotModel()->getImuSensorName());
   else
     controller_node->set_parameter(rclcpp::Parameter("robot_imu_name", controller_ptr->getRobotModel()->getImuSensorName()));
+  using CoupledObservation = wolf_msgs::msg::LocoManipulationObservation;
+  if (!controller_node->has_parameter("mpc_contract_profile"))
+    controller_node->declare_parameter<std::string>("mpc_contract_profile", "");
+  const auto profile = controller_node->get_parameter("mpc_contract_profile").as_string();
+  coupled_mpc_ = profile == CoupledObservation::PROFILE;
+  if (!profile.empty() && !coupled_mpc_)
+    throw std::invalid_argument("Unsupported MPC contract profile");
+  const int contract_version = coupled_mpc_ ? CoupledObservation::VERSION : 2;
   if (!controller_node->has_parameter("mpc_contract_version"))
-    controller_node->declare_parameter<int>("mpc_contract_version", 2);
+    controller_node->declare_parameter<int>("mpc_contract_version", contract_version);
   if (!controller_node->has_parameter("mpc_world_frame"))
     controller_node->declare_parameter<std::string>("mpc_world_frame", WORLD_FRAME_NAME);
-  if (controller_node->get_parameter("mpc_contract_version").as_int() != 2 ||
+  if (controller_node->get_parameter("mpc_contract_version").as_int() != contract_version ||
       controller_node->get_parameter("mpc_world_frame").as_string() != WORLD_FRAME_NAME)
-    throw std::invalid_argument("The MPC transport requires contract version 2 in the world frame");
+    throw std::invalid_argument("The MPC transport requires the configured profile version in the world frame");
 
   // Defaults
   double default_duty_factor = 0.3;
@@ -495,8 +503,7 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
   controller_state_pub_->msg_.modes = controller_->getModesAsString();
   controller_state_pub_->msg_.current_mode = controller_->getModeAsString();
 
-  // The centroidal observation has 24 states and 24 inputs. Resolve model
-  // indices once, so arm joints and URDF traversal order cannot shift leg data.
+  // Resolve model indices once for the configured centroidal observation.
   using namespace wolf_controller::mpc_contract;
   auto* model = controller_->getRobotModel();
   const auto string_list = [&controller_node](const std::string& name,
@@ -506,8 +513,8 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
     return controller_node->get_parameter(name).as_string_array();
   };
   try {
-    if (model->getNumberArms() != 0)
-      throw std::invalid_argument("The leg-only MPC contract does not support an arm");
+    if ((!coupled_mpc_ && model->getNumberArms() != 0) || (coupled_mpc_ && model->getNumberArms() != 1))
+      throw std::invalid_argument("The robot arm configuration does not match the selected MPC contract");
     if (!std::isfinite(model->getMass()) || model->getMass() <= 0.0)
       throw std::invalid_argument("MPC requires a positive finite robot mass");
     const auto contact_defaults = controller_node->has_parameter("mpc_contact_names")
@@ -521,6 +528,9 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
 
     std::vector<std::string> joint_defaults;
     if (!controller_node->has_parameter("mpc_joint_names")) {
+      if (coupled_mpc_) {
+        joint_defaults = {"kinova_joint_1", "kinova_joint_2", "kinova_joint_3", "kinova_joint_4"};
+      }
       for (const auto& leg : canonicalLegOrder(model->getLegNames())) {
         for (const auto index : model->getLimbJointsIds(leg)) {
           const auto& names = model->getJointNames();
@@ -534,13 +544,26 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
       }
     }
     const auto joint_names = string_list("mpc_joint_names", joint_defaults);
-    if (joint_names.size() != kJointCount || !uniqueNames(joint_names))
-      throw std::invalid_argument("mpc_joint_names must contain twelve distinct leg joints in planner order");
+    const auto joint_count = coupled_mpc_ ? wolf_wbid::IDProblem::CoupledReference::actuatorCount : kJointCount;
+    if (joint_names.size() != joint_count || !uniqueNames(joint_names))
+      throw std::invalid_argument("mpc_joint_names must contain every actuator in planner order");
     std::vector<unsigned int> leg_joint_indices;
     for (const auto& leg : model->getLegNames()) {
       const auto& indices = model->getLimbJointsIds(leg);
       leg_joint_indices.insert(leg_joint_indices.end(), indices.begin(), indices.end());
     }
+    if (coupled_mpc_) {
+      const auto& arm = model->getLimbJointsIds(model->getArmNames().front());
+      leg_joint_indices.insert(leg_joint_indices.end(), arm.begin(), arm.end());
+      if (leg_joint_indices.size() != joint_count ||
+          model->getJointNum() != FLOATING_BASE_DOFS + joint_count ||
+          std::any_of(joint_names.begin(), joint_names.begin() + 4, [](const auto& name) {
+            return name != "kinova_joint_1" && name != "kinova_joint_2" &&
+                   name != "kinova_joint_3" && name != "kinova_joint_4";
+          }))
+        throw std::invalid_argument("The coupled profile requires the four Kinova joints before the leg joints");
+    }
+    mpc_joint_indices_.resize(joint_count);
     for (std::size_t i = 0; i < joint_names.size(); ++i) {
       const int index = model->getJointIndex(joint_names[i]);
       if (index < FLOATING_BASE_DOFS || index >= static_cast<int>(model->getJointNum()) ||
@@ -548,11 +571,23 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
         throw std::invalid_argument("Unknown or invalid MPC joint: " + joint_names[i]);
       mpc_joint_indices_[i] = static_cast<std::size_t>(index);
     }
-    auto publisher = controller_node->create_publisher<wolf_msgs::msg::MpcObservation>(
-        "wolf_controller/mpc_observation", rclcpp::QoS(1));
-    mpc_observation_pub_ = std::make_shared<realtime_tools::RealtimePublisher<wolf_msgs::msg::MpcObservation>>(publisher);
-    mpc_observation_pub_->msg_.state.value.resize(kStateSize);
-    mpc_observation_pub_->msg_.input.value.resize(kInputSize);
+    if (coupled_mpc_) {
+      auto publisher = controller_node->create_publisher<CoupledObservation>(
+          "wolf_controller/loco_manipulation/observation", rclcpp::QoS(1));
+      coupled_observation_pub_ = std::make_shared<realtime_tools::RealtimePublisher<CoupledObservation>>(publisher);
+      auto& msg = coupled_observation_pub_->msg_;
+      msg.header.frame_id = WORLD_FRAME_NAME;
+      msg.profile = CoupledObservation::PROFILE;
+      msg.version = CoupledObservation::VERSION;
+      msg.observation.state.value.resize(12 + joint_count);
+      msg.observation.input.value.resize(kForceCount + joint_count);
+    } else {
+      auto publisher = controller_node->create_publisher<wolf_msgs::msg::MpcObservation>(
+          "wolf_controller/mpc_observation", rclcpp::QoS(1));
+      mpc_observation_pub_ = std::make_shared<realtime_tools::RealtimePublisher<wolf_msgs::msg::MpcObservation>>(publisher);
+      mpc_observation_pub_->msg_.state.value.resize(kStateSize);
+      mpc_observation_pub_->msg_.input.value.resize(kInputSize);
+    }
   } catch (const std::exception& error) {
     // A robot without the centroidal MPC contract may still use the normal WPG.
     RCLCPP_WARN(controller_node->get_logger(), "MPC observation disabled: %s", error.what());
@@ -569,7 +604,7 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
         result.successful = true;
         for (const auto& parameter : parameters) {
           const auto& name = parameter.get_name();
-          if (name == "mpc_contract_version" || name == "mpc_world_frame" ||
+          if (name == "mpc_contract_version" || name == "mpc_contract_profile" || name == "mpc_world_frame" ||
               name == "mpc_joint_names" || name == "mpc_contact_names" ||
               name == "mpc_contact_reference_timeout") {
             result.successful = false;
@@ -597,6 +632,61 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
         reference.valid = true;
         contact_reference_.writeFromNonRT(reference);
       });
+  if (coupled_observation_pub_) {
+    coupled_policy_.initRT(CoupledPolicySample{});
+    std::array<std::size_t, kContactCount> model_foot_indices{};
+    for (std::size_t i = 0; i < model_foot_indices.size(); ++i) {
+      model_foot_indices[i] = std::find(feet.begin(), feet.end(), mpc_contact_names_[i]) - feet.begin();
+    }
+    coupled_policy_sub_ = controller_node->create_subscription<wolf_msgs::msg::LocoManipulationPolicy>(
+        "wolf_controller/loco_manipulation/policy", rclcpp::QoS(1),
+        [this, gate = callback_gate_, clock = controller_node->get_clock(), model_foot_indices](
+            wolf_msgs::msg::LocoManipulationPolicy::ConstSharedPtr message) {
+          auto lease = gate->enter();
+          if (!lease || !active_.load(std::memory_order_acquire) ||
+              observed_state_.load(std::memory_order_acquire) != wolf_controller::StateMachine::ACTIVE) return;
+          const auto epoch = coupled_epoch_.load(std::memory_order_acquire);
+          if (message->version != CoupledObservation::VERSION || message->profile != CoupledObservation::PROFILE ||
+              message->header.frame_id != WORLD_FRAME_NAME || message->epoch != epoch ||
+              message->sequence == 0 || (last_coupled_policy_epoch_ == epoch &&
+                                         message->sequence <= last_coupled_policy_sequence_)) return;
+          const auto age = (clock->now() - rclcpp::Time(message->header.stamp, clock->get_clock_type())).seconds();
+          if (age < 0.0 || age > contact_reference_timeout_) return;
+          const auto vector = [](const auto& value) { return Eigen::Vector3d(value.x, value.y, value.z); };
+          const auto& orientation = message->base_pose.orientation;
+          Eigen::Quaterniond rotation(orientation.w, orientation.x, orientation.y, orientation.z);
+          if (!rotation.coeffs().allFinite() || std::abs(rotation.squaredNorm() - 1.0) > 1e-5) return;
+          CoupledPolicySample sample;
+          auto& reference = sample.reference;
+          reference.base_pose.linear() = rotation.normalized().toRotationMatrix();
+          reference.base_pose.translation() = vector(message->base_pose.position);
+          reference.base_velocity.head<3>() = vector(message->base_twist.linear);
+          reference.base_velocity.tail<3>() = vector(message->base_twist.angular);
+          if (!reference.base_pose.translation().allFinite() || !reference.base_velocity.allFinite()) return;
+          for (std::size_t i = 0; i < model_foot_indices.size(); ++i) {
+            const auto index = model_foot_indices[i];
+            reference.foot_position[index] = vector(message->foot_position[i]);
+            reference.foot_velocity[index] = vector(message->foot_velocity[i]);
+            reference.contact_force[index] = vector(message->contact_force[i]);
+            reference.contact[index] = message->contact[i];
+            if (!reference.foot_position[index].allFinite() || !reference.foot_velocity[index].allFinite() ||
+                !reference.contact_force[index].allFinite()) return;
+            if (!reference.contact[index]) reference.contact_force[index].setZero();
+          }
+          for (std::size_t i = 0; i < mpc_joint_indices_.size(); ++i) {
+            const auto index = mpc_joint_indices_[i] - FLOATING_BASE_DOFS;
+            reference.joint_position[index] = message->joint_position[i];
+            reference.joint_velocity[index] = message->joint_velocity[i];
+          }
+          if (!reference.joint_position.allFinite() || !reference.joint_velocity.allFinite()) return;
+          sample.received = std::chrono::steady_clock::now();
+          sample.epoch = epoch;
+          sample.valid = true;
+          coupled_policy_.writeFromNonRT(sample);
+          last_coupled_policy_epoch_ = epoch;
+          last_coupled_policy_sequence_ = message->sequence;
+        });
+  }
   controller_->getRobotModel()->getJointPosition(tmp_vectorXd_);
 
 
@@ -904,7 +994,8 @@ bool ControllerRosWrapper::setControlModeCB(const StringRequest::SharedPtr req, 
   res->success = false;
   if (req->data == "WPG") res->success = enqueue(CommandType::Wpg);
   if (req->data == "RESET") res->success = enqueue(CommandType::ResetBase);
-  if (req->data == "MPC" || req->data == "EXT")
+  if ((!coupled_mpc_ && (req->data == "MPC" || req->data == "EXT")) ||
+      (coupled_mpc_ && req->data == "LOCO_MANIPULATION"))
     res->success = mpcReady() && enqueue(CommandType::Mpc);
   return res->success;
 }
@@ -924,6 +1015,7 @@ void ControllerRosWrapper::setActive(bool active)
   active_.store(false, std::memory_order_release);
   completion_changed_.notify_all();
   reference_generation_.fetch_add(1, std::memory_order_acq_rel);
+  if (coupled_mpc_) coupled_epoch_.fetch_add(1, std::memory_order_acq_rel);
   contact_reference_.writeFromNonRT(ContactReference{});
   contact_reference_adopted_.store(false);
   mpc_ready_.store(false);
@@ -975,7 +1067,8 @@ void ControllerRosWrapper::applyCommands()
       case CommandType::DecreaseHeight: controller_->getFootholdsPlanner()->decreaseStepHeight(); break;
       case CommandType::Wpg: controller_->selectControlMode("WPG"); break;
       case CommandType::Mpc:
-        if (mpcReady() && controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_))
+        if (mpcReady() && (coupled_mpc_ ? controller_->getIDProblem()->hasCoupledReference()
+                                      : controller_->getIDProblem()->externalMpcReferencesReady(contact_reference_timeout_)))
           controller_->selectControlMode("EXT");
         break;
       case CommandType::ResetBase: controller_->resetBase(); break;
@@ -1009,6 +1102,10 @@ void ControllerRosWrapper::updateExternalReferences()
   last_cycle_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
   mpc_ready_.store(false, std::memory_order_release);
+  if (coupled_mpc_) {
+    updateCoupledReference();
+    return;
+  }
   if (!mpc_observation_pub_ && controller_->getRobotModel()->getNumberArms() != 0) return;
   const bool active = controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE;
   const bool external = active && controller_->getControlMode() == wolf_controller::ControllerCore::EXT;
@@ -1060,9 +1157,34 @@ void ControllerRosWrapper::updateExternalReferences()
   }
 }
 
+void ControllerRosWrapper::updateCoupledReference()
+{
+  auto* problem = controller_->getIDProblem();
+  const bool active = controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE;
+  const auto* sample = coupled_observation_pub_ ? coupled_policy_.readFromRT() : nullptr;
+  if (active && sample && sample->valid &&
+      sample->epoch == coupled_epoch_.load(std::memory_order_acquire)) {
+    const auto age = std::chrono::duration<double>(std::chrono::steady_clock::now() - sample->received).count();
+    if (age >= 0.0 && age <= contact_reference_timeout_ && problem->setCoupledReference(sample->reference)) {
+      mpc_ready_.store(true, std::memory_order_release);
+      return;
+    }
+  }
+  problem->clearCoupledReference();
+  if (active && controller_->getControlMode() == wolf_controller::ControllerCore::EXT)
+    applyEmergencyStop();
+  else if (active && controller_->getRequestedControlMode() == wolf_controller::ControllerCore::EXT)
+    controller_->selectControlMode("WPG");
+}
+
 void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Duration& period)
 {
-  observed_state_.store(controller_->getStateMachine()->getCurrentState(), std::memory_order_release);
+  const auto state = controller_->getStateMachine()->getCurrentState();
+  const auto previous = observed_state_.exchange(state, std::memory_order_acq_rel);
+  if (coupled_mpc_ && state != previous &&
+      (state == wolf_controller::StateMachine::ACTIVE || previous == wolf_controller::StateMachine::ACTIVE)) {
+    coupled_epoch_.fetch_add(1, std::memory_order_acq_rel);
+  }
   observed_mode_.store(controller_->getControlMode(), std::memory_order_release);
   requested_mode_.store(controller_->getRequestedControlMode(), std::memory_order_release);
   completed_operation_.store(applied_operation_, std::memory_order_release);
@@ -1228,9 +1350,8 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
   else
     mpc_time_ = 0.0;
 
-  if (mpc_observation_pub_ && mpc_observation_pub_->trylock()) {
+  const auto fillObservation = [&](wolf_msgs::msg::MpcObservation& message) {
     using namespace wolf_controller::mpc_contract;
-    auto& message = mpc_observation_pub_->msg_;
     controller_->getRobotModel()->getCentroidalMomentum(tmp_vector6d_);
     controller_->getRobotModel()->getFloatingBasePose(tmp_affine3d_);
     const double mass = controller_->getRobotModel()->getMass();
@@ -1246,7 +1367,7 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
     message.state.value[11] = base_rpy_.x();
     base_rpy_prev_ = base_rpy_;
     controller_->getRobotModel()->getJointPosition(tmp_vectorXd_);
-    for (std::size_t i = 0; i < kJointCount; ++i)
+    for (std::size_t i = 0; i < mpc_joint_indices_.size(); ++i)
       message.state.value[12 + i] = tmp_vectorXd_(mpc_joint_indices_[i]);
 
     std::array<bool, kContactCount> contacts{};
@@ -1257,11 +1378,21 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
       contacts[i] = controller_->getStateEstimator()->getContact(mpc_contact_names_[i]);
     }
     controller_->getRobotModel()->getJointVelocity(tmp_vectorXd_);
-    for (std::size_t i = 0; i < kJointCount; ++i)
+    for (std::size_t i = 0; i < mpc_joint_indices_.size(); ++i)
       message.input.value[kForceCount + i] = tmp_vectorXd_(mpc_joint_indices_[i]);
     message.time = mpc_time_;
     message.mode = encodeMode(contacts);
+  };
+  if (mpc_observation_pub_ && mpc_observation_pub_->trylock()) {
+    fillObservation(mpc_observation_pub_->msg_);
     mpc_observation_pub_->unlockAndPublish();
+  }
+  if (coupled_observation_pub_ && coupled_observation_pub_->trylock()) {
+    auto& message = coupled_observation_pub_->msg_;
+    message.header.stamp = time;
+    message.epoch = coupled_epoch_.load(std::memory_order_acquire);
+    fillObservation(message.observation);
+    coupled_observation_pub_->unlockAndPublish();
   }
 
 }
