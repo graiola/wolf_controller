@@ -135,7 +135,7 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     {"robot_description", urdf_text}, {"robot_description_semantic", srdf_text},
     {"robot_name", "lifecycle_gate"}, {"tf_prefix", "/"}, {"input_device", "none"},
     {"imu_sensor_name", "imu"}, {"period", 0.005}, {"use_sim_time", true},
-    {"odom_topic", "odom"}, {"service_completion_timeout", 0.2},
+    {"odom_topic", "odom"}, {"service_completion_timeout", arm_profile ? 0.7 : 0.2},
     {"default_cutoff_freq_qdot", 30.0}, {"default_cutoff_freq_gyroscope", 30.0},
     {"default_cutoff_freq_accelerometer", 30.0},
     {"default_base_linear_velocity_y", 0.25}, {"default_base_angular_velocity", 0.4}

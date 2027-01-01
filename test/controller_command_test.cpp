@@ -92,6 +92,14 @@ void checkFaultRearm(wolf_controller::ControllerCore& core, ControllerRosWrapper
     require(core.getPosture() == Core::posture_t::UP, "Fresh stand-up never reached the control thread");
     require(fresh.wait_for(0ms) != std::future_status::ready, "Stand-up acknowledged admission as completion");
     state->updateStateMachine(0.005);
+    if (core.getRobotModel()->getNumberArms() != 0) {
+      // The fresh request must survive the arm's explicit settling period.
+      for (int tick = 1; tick < 100; ++tick) {
+        require(state->getCurrentState() == State::IDLE && core.getPosture() == Core::posture_t::UP,
+                "The arm either rearmed before settling or lost the explicit stand-up");
+        state->updateStateMachine(0.005);
+      }
+    }
     const bool fresh_survived_exit = state->getCurrentState() == State::INIT &&
                                     core.getPosture() == Core::posture_t::UP;
     std::cout << "FAULT_REARM fresh_idle_request_survived_exit=" << fresh_survived_exit << '\n';
