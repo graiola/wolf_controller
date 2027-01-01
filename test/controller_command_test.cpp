@@ -165,6 +165,11 @@ void test(const std::string& urdf, const std::string& srdf) {
             "Base-relative Cartesian Jacobian disagrees with finite differences");
   }
   model.update();
+  const auto& stand_down = model.getStandDownJointPostion();
+  for (int index = FLOATING_BASE_DOFS; index < model.getJointNum(); ++index) {
+    core.setJointPosition(index, stand_down(index));
+  }
+  core.update(0.005);
   ControllerRosWrapper wrapper(node, &core);
   DevicesHandler devices;
   devices.addDevice(DevicesHandler::HIGH, std::make_shared<TwistHandler>(node, &core, "wolf_controller/priority_twist"));

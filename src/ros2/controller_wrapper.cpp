@@ -211,6 +211,20 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
                 controller_node->get_namespace(), default_cutoff_freq_qdot);
   }
 
+  if (controller_->getRobotModel()->getNumberArms() > 0) {
+    // Limit swing height and speed for a loaded Spot stance.
+    double arm_swing_frequency = 3.0;
+    double arm_step_height = 0.06;
+    controller_node->get_parameter("arm_wpg_swing_frequency", arm_swing_frequency);
+    controller_node->get_parameter("arm_wpg_step_height", arm_step_height);
+    if (!std::isfinite(arm_swing_frequency) || arm_swing_frequency <= 0.0 || arm_swing_frequency > 6.0 ||
+        !std::isfinite(arm_step_height) || arm_step_height <= 0.0 || arm_step_height > max_step_height) {
+      throw std::invalid_argument("Invalid arm WPG swing frequency or step height");
+    }
+    default_swing_frequency = arm_swing_frequency;
+    default_step_height = arm_step_height;
+  }
+
   double default_push_recovery_sensibility = 0.0; // [0.0,1.0]
   if (!controller_node->get_parameter("default_push_recovery_sensibility", default_push_recovery_sensibility))
   {
@@ -685,9 +699,16 @@ bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::
   // A request reported rejected during a fault must never remain queued for
   // later application after IDLE. Runtime faults still invalidate generations
   // and interrupt operations admitted before the fault became observable.
-  if (observed_state_.load(std::memory_order_acquire) == wolf_controller::StateMachine::ANOMALY) {
+  const auto current_state = observed_state_.load(std::memory_order_acquire);
+  if (current_state == wolf_controller::StateMachine::ANOMALY) {
     response->success = false;
     response->message = "Controller fault active; wait for IDLE before requesting a transition";
+    return false;
+  }
+  if (type == CommandType::StandUp && current_state == wolf_controller::StateMachine::IDLE &&
+      controller_->getRobotModel()->getNumberArms() > 0 && !controller_->armJointsClearOfStops()) {
+    response->success = false;
+    response->message = "Stand-up requires measured arm joints clear of their mechanical stops";
     return false;
   }
   const auto generation = reference_generation_.load(std::memory_order_acquire);
