@@ -634,13 +634,26 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
       });
   if (coupled_observation_pub_) {
     coupled_policy_.initRT(CoupledPolicySample{});
+    const auto joint_names = controller_node->get_parameter("mpc_joint_names").as_string_array();
+    std::array<urdf::JointConstSharedPtr, 4> arm_joints;
+    for (std::size_t arm = 0; arm < arm_joints.size(); ++arm) {
+      auto joint = model->getUrdf().getJoint(joint_names[arm]);
+      if (!joint || !joint->limits || !std::isfinite(joint->limits->velocity) || joint->limits->velocity <= 0.0 ||
+          (joint->type != urdf::Joint::REVOLUTE && joint->type != urdf::Joint::CONTINUOUS) ||
+          (joint->type == urdf::Joint::REVOLUTE &&
+           (!std::isfinite(joint->limits->lower) || !std::isfinite(joint->limits->upper) ||
+            joint->limits->lower >= joint->limits->upper))) {
+        throw std::invalid_argument("Invalid URDF joint limits for coupled actuator " + joint_names[arm]);
+      }
+      arm_joints[arm] = std::move(joint);
+    }
     std::array<std::size_t, kContactCount> model_foot_indices{};
     for (std::size_t i = 0; i < model_foot_indices.size(); ++i) {
       model_foot_indices[i] = std::find(feet.begin(), feet.end(), mpc_contact_names_[i]) - feet.begin();
     }
     coupled_policy_sub_ = controller_node->create_subscription<wolf_msgs::msg::LocoManipulationPolicy>(
         "wolf_controller/loco_manipulation/policy", rclcpp::QoS(1),
-        [this, gate = callback_gate_, clock = controller_node->get_clock(), model_foot_indices](
+        [this, gate = callback_gate_, clock = controller_node->get_clock(), model_foot_indices, arm_joints](
             wolf_msgs::msg::LocoManipulationPolicy::ConstSharedPtr message) {
           auto lease = gate->enter();
           if (!lease || !active_.load(std::memory_order_acquire) ||
@@ -673,6 +686,14 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
             if (!reference.foot_position[index].allFinite() || !reference.foot_velocity[index].allFinite() ||
                 !reference.contact_force[index].allFinite()) return;
             if (!reference.contact[index]) reference.contact_force[index].setZero();
+          }
+          for (std::size_t arm = 0; arm < arm_joints.size(); ++arm) {
+            const auto& joint = arm_joints[arm];
+            const double position = message->joint_position[arm];
+            const double velocity = message->joint_velocity[arm];
+            if (std::abs(velocity) > joint->limits->velocity ||
+                (joint->type == urdf::Joint::REVOLUTE &&
+                 (position < joint->limits->lower || position > joint->limits->upper))) return;
           }
           for (std::size_t i = 0; i < mpc_joint_indices_.size(); ++i) {
             const auto index = mpc_joint_indices_[i] - FLOATING_BASE_DOFS;
@@ -1089,6 +1110,7 @@ void ControllerRosWrapper::publishSelectedTwist(const std::array<double, 6>& com
   msg = geometry_msgs::msg::Twist{};
   if (active_.load(std::memory_order_acquire) &&
       controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE &&
+      (!coupled_mpc_ || controller_->getPosture() != wolf_controller::ControllerCore::DOWN) &&
       std::all_of(command.begin(), command.end(), [](double v) { return std::isfinite(v); })) {
     msg.linear.x = command[0]; msg.linear.y = command[1]; msg.linear.z = command[2];
     msg.angular.x = command[3]; msg.angular.y = command[4]; msg.angular.z = command[5];
@@ -1388,7 +1410,10 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
     fillObservation(mpc_observation_pub_->msg_);
     mpc_observation_pub_->unlockAndPublish();
   }
-  if (coupled_observation_pub_ && coupled_observation_pub_->trylock()) {
+  // Once ACTIVE ends, the state stream announces the transition. Publishing
+  // a successor epoch here would look like a mid-session change if DDS
+  // delivered the observation before the new controller state.
+  if (state == wolf_controller::StateMachine::ACTIVE && coupled_observation_pub_ && coupled_observation_pub_->trylock()) {
     auto& message = coupled_observation_pub_->msg_;
     message.header.stamp = time;
     message.epoch = coupled_epoch_.load(std::memory_order_acquire);
