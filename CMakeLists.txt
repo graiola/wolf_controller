@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(ament_cmake REQUIRED)
 
 set(dependencies
-  builtin_interfaces controller_interface geometry_msgs hardware_interface
+  builtin_interfaces controller_interface diagnostic_msgs geometry_msgs hardware_interface
   nav_msgs pluginlib rclcpp rclcpp_lifecycle realtime_tools sensor_msgs std_srvs
   tf2 tf2_eigen tf2_ros wolf_controller_core
   wolf_controller_utils wolf_estimation wolf_msgs wolf_wbid)

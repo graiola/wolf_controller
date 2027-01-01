@@ -7,6 +7,7 @@
 #define CONTROLLER_WRAPPER_H
 
 // ROS
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <realtime_tools/realtime_publisher.h>
@@ -109,6 +110,7 @@ protected:
     /** @brief Real time publisher - foot holds */
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::FootHolds>> foot_holds_pub_;
     /** @brief Real time publisher - terrain estimation */
+    std::shared_ptr<realtime_tools::RealtimePublisher<diagnostic_msgs::msg::DiagnosticArray>> support_selection_pub_;
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::TerrainEstimation>> terrain_estimation_pub_;
     /** @brief Real time publisher - friction cones */
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::FrictionCones>> friction_cones_pub_;

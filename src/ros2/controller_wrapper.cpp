@@ -12,7 +12,9 @@
 // System
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
+#include <string_view>
 
 
 ControllerRosWrapper::ControllerRosWrapper(rclcpp_lifecycle::LifecycleNode::SharedPtr controller_node, wolf_controller::ControllerCore* const controller_ptr)
@@ -416,6 +418,21 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
   foot_holds_pub_->msg_.virtual_foothold.resize(n_feet);
 
   // Terrain estimation
+  const char* profile_support = std::getenv("WOLF_PROFILE_SUPPORT_SELECTION");
+  if (profile_support && std::string_view(profile_support) == "1") {
+    using Diagnostics = diagnostic_msgs::msg::DiagnosticArray;
+    const auto publisher = controller_node->create_publisher<Diagnostics>(
+      "wolf_controller/support_selection", rclcpp::QoS(4));
+    support_selection_pub_ = std::make_shared<realtime_tools::RealtimePublisher<Diagnostics>>(publisher);
+    auto& status = support_selection_pub_->msg_.status.emplace_back();
+    status.name = "WoLF inverse dynamics support selection";
+    for (const auto& foot : controller_->getRobotModel()->getFootNames()) {
+      auto& entry = status.values.emplace_back();
+      entry.key = foot;
+      entry.value = "0";
+    }
+  }
+
   auto terrain_estimation_pub = controller_node->create_publisher<wolf_msgs::msg::TerrainEstimation>("wolf_controller/terrain_estimation", rclcpp::QoS(4));
   terrain_estimation_pub_ = std::make_shared<realtime_tools::RealtimePublisher<wolf_msgs::msg::TerrainEstimation>>(terrain_estimation_pub);
   terrain_estimation_pub_->msg_.header.frame_id = WORLD_FRAME_NAME;
@@ -1086,6 +1103,18 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
     }
     contact_forces_pub_->msg_.header.stamp = time;
     contact_forces_pub_->unlockAndPublish();
+  }
+
+  if (support_selection_pub_ && support_selection_pub_->trylock()) {
+    const auto state = controller_->getStateMachine()->getCurrentState();
+    const auto* problem = controller_->getIDProblem();
+    const bool solving = problem && (state == wolf_controller::StateMachine::ACTIVE ||
+      state == wolf_controller::StateMachine::STANDING_UP || state == wolf_controller::StateMachine::STANDING_DOWN);
+    for (auto& entry : support_selection_pub_->msg_.status.front().values) {
+      entry.value.front() = solving && problem->isContactEnabled(entry.key) ? '1' : '0';
+    }
+    support_selection_pub_->msg_.header.stamp = time;
+    support_selection_pub_->unlockAndPublish();
   }
 
   if(terrain_estimation_pub_.get() && terrain_estimation_pub_->trylock())
