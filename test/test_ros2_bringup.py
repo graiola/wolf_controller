@@ -348,6 +348,25 @@ def test_public_simulator_bringup_publishes_control_interfaces(expand, robot, ar
     assert hardware_joints == [joint.get("name") for joint in simulator.findall("ros2_control/joint")]
 
 
+@pytest.mark.parametrize(
+    "arguments,height",
+    [
+        ({}, 0.0),
+        ({"arm_name": "kinova"}, 0.12),
+        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1"}, 0.17),
+        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1", "initial_xyz": "[0,0,0.2]"}, 0.2),
+    ],
+)
+def test_spot_simulator_uses_profile_specific_spawn_clearance(expand, arguments, height):
+    try:
+        share = Path(get_package_share_directory("spot_description"))
+    except PackageNotFoundError:
+        pytest.skip("Spot description is not installed")
+    nodes, _, _ = expand(entrypoint=share / "launch/controller.launch.xml", launch_planner="false", real=True,
+                         input_device="none", **arguments)
+    assert nodes["/spawn_robot"]["parameters"]["initial_xyz"] == [0.0, 0.0, height]
+
+
 @pytest.mark.parametrize("robot_name", ["", "fleet/vision60"])
 @pytest.mark.parametrize("sensors", ["false", "true"])
 @pytest.mark.parametrize("use_sim_time", ["false", "true"])
