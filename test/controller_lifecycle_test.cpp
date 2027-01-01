@@ -67,12 +67,12 @@ struct Interfaces {
   std::vector<std::string> state_names;
 
   void assign(Controller& controller, const std::map<std::string, double>& posture,
-              bool omit_imu = false) {
+              bool omit_imu = false, const std::string& omit_command = {}) {
     controller.release_interfaces();
     const auto command_names = controller.command_interface_configuration().names;
     state_names = controller.state_interface_configuration().names;
-    require(command_names.size() == 12 && state_names.size() == 46,
-            "Expected twelve effort commands, joint states and ten IMU values");
+    require(command_names.size() == posture.size() && state_names.size() == 3 * posture.size() + 10,
+            "Expected one effort command and three states per actuator plus ten IMU values");
     commands.assign(command_names.size(), 3.0);
     states.assign(state_names.size(), 0.0);
     command_handles.clear(); command_handles.reserve(command_names.size());
@@ -81,7 +81,14 @@ struct Interfaces {
     std::vector<hardware_interface::LoanedStateInterface> state_loans;
     for (std::size_t i = 0; i < command_names.size(); ++i) {
       const auto split = command_names[i].rfind('/');
-      command_handles.emplace_back(command_names[i].substr(0, split), command_names[i].substr(split + 1), &commands[i]);
+      const auto joint = command_names[i].substr(0, split);
+      require(posture.count(joint) == 1 && command_names[i].substr(split + 1) == "effort",
+              "Unexpected command interface " + command_names[i]);
+      if (joint == omit_command) {
+        commands[i] = 0.0;
+        continue;
+      }
+      command_handles.emplace_back(joint, command_names[i].substr(split + 1), &commands[i]);
       command_loans.emplace_back(command_handles.back());
     }
     for (std::size_t i = 0; i < state_names.size(); ++i) {
@@ -122,7 +129,8 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     if (state.name_ == "standdown")
       for (const auto& joint : state.joint_values_)
         if (joint.second.size() == 1) posture[joint.first] = joint.second.front();
-  require(posture.size() == 12, "Fixture must define twelve standdown joints");
+  const bool arm_profile = posture.count("kinova_joint_4") != 0;
+  require(posture.size() == (arm_profile ? 16 : 12), "Fixture must define every stand-down joint");
   const std::vector<rclcpp::Parameter> parameters{
     {"robot_description", urdf_text}, {"robot_description_semantic", srdf_text},
     {"robot_name", "lifecycle_gate"}, {"tf_prefix", "/"}, {"input_device", "none"},
@@ -193,13 +201,16 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
       auto emergency = client_node->create_client<Trigger>("wolf_controller/emergency_stop");
       require(down->wait_for_service(3s) && up->wait_for_service(3s) && mode->wait_for_service(3s), "Controller services not discovered");
       const auto telemetry_deadline = std::chrono::steady_clock::now() + 3s;
-      while ((state_messages == 0 || observation_messages == 0 || odom_messages == 0 || stop_messages == 0) &&
+      while ((state_messages == 0 || (!arm_profile && observation_messages == 0) ||
+              odom_messages == 0 || stop_messages == 0) &&
              std::chrono::steady_clock::now() < telemetry_deadline) {
         require(update() == Return::OK, "Idle update failed while receiving telemetry");
         std::this_thread::sleep_for(5ms);
       }
-      require(state_messages > 0 && observation_messages > 0 && odom_messages > 0 && stop_messages > 0,
-              "Active lifecycle failed to publish controller state, 24/24 observation, odometry and selected zero twist over DDS");
+      require(state_messages > 0 && odom_messages > 0 && stop_messages > 0,
+              "Active lifecycle failed to publish controller state, odometry and selected zero twist over DDS");
+      require(arm_profile ? observation_messages == 0 : observation_messages > 0,
+              "Legacy 24/24 observation availability did not match the model profile");
       auto request = std::make_shared<wolf_msgs::srv::String::Request>(); request->data = "EXT";
       auto mode_result = mode->async_send_request(request);
       require(mode_result.wait_for(1s) == std::future_status::ready && !mode_result.get()->success,
@@ -284,6 +295,14 @@ void modelLifecycle(Loader& loader, const std::string& urdf_text, const std::str
     require(controller->command_interface_configuration().names.empty(), "Cleanup retained stale model interfaces");
   }
 
+  if (arm_profile) {
+    require(controller->configure().label() == "inactive", "Configuration before incomplete arm activation failed");
+    interfaces.assign(*controller, posture, false, "kinova_joint_4");
+    require(controller->get_node()->activate().label() != "active", "Missing arm effort interface was accepted");
+    require(interfaces.zero(), "Failed arm activation retained hardware effort");
+    controller->release_interfaces();
+    if (controller->get_node()->get_current_state().label() == "inactive") controller->get_node()->cleanup();
+  }
   require(controller->configure().label() == "inactive", "Configuration after cleanup failed");
   interfaces.assign(*controller, posture, true);
   require(controller->get_node()->activate().label() != "active", "Missing IMU interface was accepted");
