@@ -434,6 +434,22 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
       "wolf_controller/support_waist_reference", rclcpp::QoS(4));
     support_waist_reference_pub_ = std::make_shared<realtime_tools::RealtimePublisher<Pose>>(waist_publisher);
     support_waist_reference_pub_->msg_.header.frame_id = WORLD_FRAME_NAME;
+    const auto* model = controller_->getRobotModel();
+    const auto& arms = model->getArmNames();
+    if (!arms.empty()) {
+      using Efforts = sensor_msgs::msg::JointState;
+      const auto efforts_publisher = controller_node->create_publisher<Efforts>(
+        "wolf_controller/support_arm_effort_command", rclcpp::QoS(4));
+      support_arm_effort_pub_ = std::make_shared<realtime_tools::RealtimePublisher<Efforts>>(efforts_publisher);
+      auto& efforts = support_arm_effort_pub_->msg_;
+      for (const auto& arm : arms) {
+        for (const auto index : controller_->getRobotModel()->getLimbJointsIds(arm)) {
+          support_arm_effort_indices_.push_back(index);
+          efforts.name.push_back(controller_->getJointNames().at(index - FLOATING_BASE_DOFS));
+          efforts.effort.push_back(0.0);
+        }
+      }
+    }
     auto& status = support_selection_pub_->msg_.status.emplace_back();
     status.name = "WoLF inverse dynamics support selection";
     for (const auto& foot : controller_->getRobotModel()->getFootNames()) {
@@ -1139,6 +1155,16 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
     message.pose.orientation.z = rotation.z();
     message.pose.orientation.w = rotation.w();
     support_waist_reference_pub_->unlockAndPublish();
+  }
+
+  if (support_arm_effort_pub_ && support_arm_effort_pub_->trylock()) {
+    auto& message = support_arm_effort_pub_->msg_;
+    const auto& efforts = controller_->getDesiredJointEfforts();
+    for (std::size_t index = 0; index < support_arm_effort_indices_.size(); ++index) {
+      message.effort[index] = efforts(support_arm_effort_indices_[index]);
+    }
+    message.header.stamp = time;
+    support_arm_effort_pub_->unlockAndPublish();
   }
 
   if(terrain_estimation_pub_.get() && terrain_estimation_pub_->trylock())

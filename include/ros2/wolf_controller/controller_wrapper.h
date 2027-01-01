@@ -13,6 +13,7 @@
 #include <realtime_tools/realtime_publisher.h>
 #include <realtime_tools/realtime_buffer.h>
 #include <std_srvs/srv/trigger.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 
 // Eigen
 #include <Eigen/Core>
@@ -113,6 +114,8 @@ protected:
     /** @brief Real time publisher - terrain estimation */
     std::shared_ptr<realtime_tools::RealtimePublisher<diagnostic_msgs::msg::DiagnosticArray>> support_selection_pub_;
     std::shared_ptr<realtime_tools::RealtimePublisher<geometry_msgs::msg::PoseStamped>> support_waist_reference_pub_;
+    std::shared_ptr<realtime_tools::RealtimePublisher<sensor_msgs::msg::JointState>> support_arm_effort_pub_;
+    std::vector<unsigned int> support_arm_effort_indices_;
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::TerrainEstimation>> terrain_estimation_pub_;
     /** @brief Real time publisher - friction cones */
     std::shared_ptr<realtime_tools::RealtimePublisher<wolf_msgs::msg::FrictionCones>> friction_cones_pub_;
