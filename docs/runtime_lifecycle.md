@@ -116,6 +116,8 @@ next update. Callers must observe `controller_state.current_mode` to confirm
 adoption. `MPC` and `EXT` are equivalent guarded requests: both require current
 ACTIVE-state readiness and all eleven reference topics (contacts plus ten WBID
 channels). The mode is rechecked on application, including requests named EXT.
+Arm-equipped models keep WPG and disable the legacy MPC observation and
+reference adoption path.
 Emergency stop bypasses a full command queue and is processed before all queued
 commands on the next cycle. It uses the existing ANOMALY/stand-down response;
 it is not a hardware power disconnect.

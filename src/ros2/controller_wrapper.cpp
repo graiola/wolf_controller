@@ -449,6 +449,8 @@ void ControllerRosWrapper::initialize(const rclcpp_lifecycle::LifecycleNode::Sha
     return controller_node->get_parameter(name).as_string_array();
   };
   try {
+    if (model->getNumberArms() != 0)
+      throw std::invalid_argument("The leg-only MPC contract does not support an arm");
     if (!std::isfinite(model->getMass()) || model->getMass() <= 0.0)
       throw std::invalid_argument("MPC requires a positive finite robot mass");
     const auto contact_defaults = controller_node->has_parameter("mpc_contact_names")
@@ -943,6 +945,7 @@ void ControllerRosWrapper::updateExternalReferences()
   last_cycle_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
     std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
   mpc_ready_.store(false, std::memory_order_release);
+  if (!mpc_observation_pub_ && controller_->getRobotModel()->getNumberArms() != 0) return;
   const bool active = controller_->getStateMachine()->getCurrentState() == wolf_controller::StateMachine::ACTIVE;
   const bool external = active && controller_->getControlMode() == wolf_controller::ControllerCore::EXT;
   const bool pending_external = active && controller_->getRequestedControlMode() == wolf_controller::ControllerCore::EXT;
