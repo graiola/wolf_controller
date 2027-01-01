@@ -896,12 +896,15 @@ bool ControllerRosWrapper::completeOperation(CommandType type, TriggerResponse::
     response->message = "Controller command queue full";
     return false;
   }
-  const auto reached_target = [this, type, id] {
+  const bool require_park = type == CommandType::StandDown && controller_->poweredParkEnabled() &&
+                           current_state != wolf_controller::StateMachine::IDLE;
+  const auto reached_target = [this, type, id, require_park] {
     if (completed_operation_.load(std::memory_order_acquire) < id) return false;
     const auto state = observed_state_.load(std::memory_order_acquire);
     if (type == CommandType::StandUp) return state == wolf_controller::StateMachine::ACTIVE;
     if (type == CommandType::StandDown) {
-      return state == wolf_controller::StateMachine::IDLE || state == wolf_controller::StateMachine::PARKED;
+      return require_park ? state == wolf_controller::StateMachine::PARKED :
+          state == wolf_controller::StateMachine::IDLE || state == wolf_controller::StateMachine::PARKED;
     }
     return observed_mode_.load() != wolf_controller::ControllerCore::RESET &&
       requested_mode_.load() != wolf_controller::ControllerCore::RESET;
@@ -1239,6 +1242,11 @@ void ControllerRosWrapper::publish(const rclcpp::Time& time, const rclcpp::Durat
 {
   const auto state = controller_->getStateMachine()->getCurrentState();
   const auto previous = observed_state_.exchange(state, std::memory_order_acq_rel);
+  if (state == wolf_controller::StateMachine::ANOMALY && state != previous) {
+    // Keep an asynchronous transition waiter interrupted even after ANOMALY
+    // returns to IDLE. Queued work from the interrupted session is stale.
+    reference_generation_.fetch_add(1, std::memory_order_acq_rel);
+  }
   if (coupled_mpc_ && state != previous &&
       (state == wolf_controller::StateMachine::ACTIVE || previous == wolf_controller::StateMachine::ACTIVE)) {
     coupled_epoch_.fetch_add(1, std::memory_order_acq_rel);
