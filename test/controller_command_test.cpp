@@ -132,6 +132,31 @@ void test(const std::string& urdf, const std::string& srdf) {
   require(measured_pose.translation().norm() > 0.01, "Physical fixture cannot distinguish a default task pose");
   require(reported_pose.matrix().isApprox(measured_pose.matrix()),
           "Cartesian task actual pose did not match the measured model");
+
+  auto& model = *core.getRobotModel();
+  const auto& base = model.getBaseLinkName();
+  const wolf_wbid::IDVariables variables(model.getJointNum(), model.getFootNames(),
+                                        wolf_wbid::IDVariables::ContactModel::POINT_CONTACT);
+  wolf_wbid::CartesianTask relative_task("relative_foot_probe", model, "lf_foot", base, variables);
+  relative_task.reset();
+  relative_task.update();
+  const auto relative_jacobian = relative_task.A().topRows(3).leftCols(model.getJointNum());
+  require(relative_jacobian.leftCols(6).norm() < 1e-8,
+          "Base-relative Cartesian objective depends on floating-base motion");
+  constexpr double perturbation = 1e-6;
+  for (int coordinate = 0; coordinate < model.getJointNum(); ++coordinate) {
+    auto before = model.getJointPositions();
+    auto after = before;
+    before(coordinate) -= perturbation;
+    after(coordinate) += perturbation;
+    Eigen::Affine3d pose_before, pose_after;
+    require(model.getPose(before, "lf_foot", base, pose_before) &&
+            model.getPose(after, "lf_foot", base, pose_after), "Relative pose finite difference failed");
+    const auto derivative = (pose_after.translation() - pose_before.translation()) / (2.0 * perturbation);
+    require((relative_jacobian.col(coordinate) - derivative).norm() < 1e-7,
+            "Base-relative Cartesian Jacobian disagrees with finite differences");
+  }
+  model.update();
   ControllerRosWrapper wrapper(node, &core);
   DevicesHandler devices;
   devices.addDevice(DevicesHandler::HIGH, std::make_shared<TwistHandler>(node, &core, "wolf_controller/priority_twist"));
