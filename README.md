@@ -47,8 +47,21 @@ the default setup supplies their combined runtime closure. The generic
 `wolf_controller_bringup.launch.xml` remains available for robot adapters with
 the same paired defaults. An explicit `planner_urdf_file` override is an
 advanced option: its physical model must match the controller's payload and
-joint contract. Paired MPC accepts four contacts and twelve leg joints; selecting an arm is
-rejected.
+joint contract. Default quadruped bringup pairs the twelve leg joints with
+the 24-state and 24-input planner.
+
+Spot with `arm_name:=kinova` adds four effort-controlled joints in the same
+hardware system. It starts in WPG unless `mpc_contract_profile:=spot_kinova_v1`
+also selects the paired coupled profile. Both planner plugins support the
+versioned 28-state and 28-input pairing. After stand-up, request
+`LOCO_MANIPULATION` and wait for `EXT` before sending coupled Cartesian
+targets. Stand down and stand up again before returning to WPG Cartesian
+control.
+
+`powered_park:=true` with `wpg_require_measured_touchdown:=true` enables a
+supported lowered posture under power after normal stand-down. An explicit
+stand-up request starts from `PARKED`. Emergency stop and controller faults
+remove arm effort.
 
 Only one WoLF core may be configured in a process. Multiple namespaces or
 controller managers inside the same Gazebo process do not isolate core state;

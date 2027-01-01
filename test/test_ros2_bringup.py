@@ -353,7 +353,7 @@ def test_public_simulator_bringup_publishes_control_interfaces(expand, robot, ar
     [
         ({}, 0.0),
         ({"arm_name": "kinova"}, 0.12),
-        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1"}, 0.17),
+        ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1"}, 0.18),
         ({"arm_name": "kinova", "mpc_contract_profile": "spot_kinova_v1", "initial_xyz": "[0.0,0.0,0.2]"}, 0.2),
     ],
 )
@@ -364,7 +364,9 @@ def test_spot_simulator_uses_profile_specific_spawn_clearance(expand, arguments,
         pytest.skip("Spot description is not installed")
     nodes, _, _ = expand(entrypoint=share / "launch/controller.launch.xml", launch_planner="false", real=True,
                          input_device="none", **arguments)
-    assert nodes["/spawn_robot"]["parameters"]["initial_xyz"] == [0.0, 0.0, height]
+    spawn = nodes["/spawn_robot"]["parameters"]
+    assert spawn["initial_xyz"] == [0.0, 0.0, height]
+    assert spawn["hold_base_during_reset"] == (arguments.get("mpc_contract_profile") == "spot_kinova_v1")
 
 
 @pytest.mark.parametrize("robot_name", ["", "fleet/vision60"])

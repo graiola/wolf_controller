@@ -169,6 +169,7 @@
             <param name="semantic_description"     value="$(var robot_name)/robot_description_semantic/description"/>
             <param name="initial_xyz"              value="$(var initial_xyz)"/>
             <param name="initial_rpy"              value="$(var initial_rpy)"/>
+            <param name="hold_base_during_reset" value="$(eval '\'$(var mpc_contract_profile)\' == \'spot_kinova_v1\' and \'$(var arm_name)\' == \'kinova\'')"/>
             <param name="world_file"               value="$(var world_file)"/>
             <param name="simulator"                value="$(var simulator)"/>
             <param name="sim_world_name"           value="$(var sim_world_name)"/>

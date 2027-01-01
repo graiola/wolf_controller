@@ -49,8 +49,13 @@ launch group has exited.
 An empty `planner_urdf_file` exports the robot-owned xacro with the controller's
 selected sensor payload. Physical links, inertias and joint limits are retained;
 simulation/control extensions and the controller's floating root are excluded.
-The launch removes its temporary export at shutdown. Nonempty `arm_name` is
-rejected because the current twelve-joint MPC contract does not control an arm.
+The launch removes its temporary export at shutdown. The twelve-joint MPC
+contract admits leg-only models. Spot with `arm_name:=kinova` can explicitly
+select `mpc_contract_profile:=spot_kinova_v1`. Its version 3 observation and
+policy topics are under `wolf_controller/loco_manipulation/`. They carry a
+28-state and 28-input policy, the model and ordered joint names, and the
+current controller epoch. This profile requires the matching default or
+adaptive planner and guarded `LOCO_MANIPULATION` admission.
 Other empty file overrides use the selected configuration for `robot_model`.
 The additional parameter YAML has the same precedence as the standalone planner
 launch: values in that file override launch-provided parameters, including
